@@ -1,36 +1,38 @@
-/// Watermark Status Indicator - small self-contained readout of the
-/// watermark worker's queue state (status panel surface).
+/// Processing Status Indicator - small self-contained readout of the
+/// post-save worker's queue state (status panel surface).
 library;
 
 import 'package:flutter/material.dart';
 
-import '../core/watermark_service.dart';
+import '../core/video_processing_service.dart';
 
-/// Live one-line watermark queue status, driven by
-/// [WatermarkService.queueStatus].
-class WatermarkStatusIndicator extends StatelessWidget {
-  const WatermarkStatusIndicator({super.key, required this.watermarkService});
+/// Live one-line queue status, driven by
+/// [VideoProcessingService.queueStatus]. Names the current job kind so the
+/// operator can tell a watermark pass from a compression run.
+class ProcessingStatusIndicator extends StatelessWidget {
+  const ProcessingStatusIndicator({super.key, required this.service});
 
-  final WatermarkService watermarkService;
+  final VideoProcessingService service;
 
   @override
   Widget build(BuildContext context) {
-    return ValueListenableBuilder<WatermarkQueueStatus>(
-      valueListenable: watermarkService.queueStatus,
+    return ValueListenableBuilder<ProcessingQueueStatus>(
+      valueListenable: service.queueStatus,
       builder: (context, status, _) {
         // pendingCount includes the in-flight job.
         final waiting = status.isProcessing
             ? status.pendingCount - 1
             : status.pendingCount;
+        final verb = status.currentKind == JobKind.compress
+            ? 'Compressing'
+            : 'Processing';
         final String text;
         if (status.isProcessing) {
-          text = waiting > 0
-              ? 'Watermarking... ($waiting queued)'
-              : 'Watermarking...';
+          text = waiting > 0 ? '$verb... ($waiting queued)' : '$verb...';
         } else if (waiting > 0) {
-          text = 'Watermark queued: $waiting';
+          text = 'Queued: $waiting';
         } else {
-          text = 'Watermark: idle';
+          text = 'Video processing: idle';
         }
 
         return Row(
@@ -44,7 +46,7 @@ class WatermarkStatusIndicator extends StatelessWidget {
               )
             else
               Icon(
-                Icons.branding_watermark_outlined,
+                Icons.movie_filter_outlined,
                 size: 14,
                 color: Theme.of(context).colorScheme.outline,
               ),

@@ -14,9 +14,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
 
+import '../core/config.dart';
 import '../core/database.dart';
 import '../core/file_paths.dart';
 import '../core/video_actions.dart';
+import '../core/video_processing_service.dart';
 import '../models/transaction.dart';
 
 /// Header/accent purple from the reference UI (#667eea).
@@ -54,9 +56,18 @@ class SearchScreen extends StatefulWidget {
     super.key,
     required this.database,
     required this.videoStoragePath,
+    required this.processingService,
+    required this.config,
   });
 
   final AppDatabase database;
+
+  /// Shared serialized FFmpeg worker - library compression goes onto the
+  /// same queue as the post-save pass so two encodes never run at once.
+  final VideoProcessingService processingService;
+
+  /// Supplies the configured compression quality (CRF).
+  final Config config;
 
   /// Resolved base folder recordings live under (config.videoStoragePath),
   /// used with [resolveVideoPath] for Play / Share (SRCH-06).
@@ -78,6 +89,13 @@ class _SearchScreenState extends State<SearchScreen> {
   bool _loading = true;
   List<Transaction> _results = [];
   int _total = 0;
+
+  /// Transaction ids handed to the compression queue this session, so a
+  /// tile cannot be double-queued while its job is still pending.
+  final Set<int> _queuedForCompression = {};
+
+  /// Progress of an in-flight "Compress all" run, or null when idle.
+  ({int done, int total})? _bulkProgress;
 
   bool get _filtersActive =>
       _labelFilter != _kLabelOptions.first ||
@@ -196,6 +214,170 @@ class _SearchScreenState extends State<SearchScreen> {
     }
     final error = await shareVideo(path);
     if (error != null) await _showError(error);
+  }
+
+  // ---------------------------------------------------------------------
+  // Compression
+  // ---------------------------------------------------------------------
+
+  /// Whether [t] still has a compression pass available to run.
+  bool _canCompress(Transaction t) =>
+      !t.isCompressed &&
+      t.endTime != null &&
+      !_queuedForCompression.contains(t.id);
+
+  /// Compresses one recording in place. The file keeps its name and its DB
+  /// row; only its size changes.
+  Future<void> _compressVideo(Transaction t) async {
+    final path = _resolvePath(t);
+    if (path == null) {
+      await _showError('Video file not found:\n${t.videoFilename}');
+      return;
+    }
+
+    setState(() => _queuedForCompression.add(t.id));
+    final ok = await _runCompression(t, path);
+    if (!mounted) return;
+
+    if (ok) {
+      await _performSearch();
+    } else {
+      setState(() => _queuedForCompression.remove(t.id));
+      await _showError(
+        'Could not compress ${t.videoFilename}.\n\n'
+        'The original video is unchanged.',
+      );
+    }
+  }
+
+  /// Runs one compression job and writes the result back to the database.
+  /// Returns whether it succeeded. Never throws.
+  Future<bool> _runCompression(Transaction t, String path) async {
+    final sizeBeforeMb = fileSizeMb(path);
+    await widget.database.updateCompressionStatus(t.id, 'processing');
+
+    final outcome = await widget.processingService.enqueueCompress(
+      CompressJob(videoPath: path, crf: widget.config.compressionCrf),
+    );
+
+    if (outcome != ProcessingOutcome.completed) {
+      await widget.database.updateCompressionStatus(t.id, 'failed');
+      return false;
+    }
+    await widget.database.completeCompression(
+      t.id,
+      originalSizeMb: sizeBeforeMb,
+      compressedSizeMb: fileSizeMb(path),
+    );
+    return true;
+  }
+
+  /// Compresses every recording that has not been compressed yet.
+  ///
+  /// Confirms first: this is minutes of solid encoding per video, so the
+  /// operator needs to know what they are starting and that the phone
+  /// should be on charge.
+  Future<void> _compressAll() async {
+    final pending = (await widget.database.getUncompressedRecordings())
+        .where((t) => !_queuedForCompression.contains(t.id))
+        .toList();
+    if (!mounted) return;
+
+    if (pending.isEmpty) {
+      await _showError('Every recording has already been compressed.');
+      return;
+    }
+
+    final totalMb = pending.fold<double>(0, (sum, t) => sum + (t.fileSizeMb ?? 0));
+    final totalMinutes = pending.fold<int>(
+          0,
+          (sum, t) => sum + (t.durationSeconds ?? 0),
+        ) ~/
+        60;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Compress ${pending.length} recording(s)?'),
+        content: Text(
+          '${totalMb.toStringAsFixed(0)} MB of video '
+          '($totalMinutes minutes of footage).\n\n'
+          'Each video is re-encoded and replaces the original. This runs '
+          'in the background and takes roughly as long as the footage '
+          'itself, so keep the phone on charge.\n\n'
+          'Recording still works while this runs.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('Compress All'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    setState(() {
+      _queuedForCompression.addAll(pending.map((t) => t.id));
+      _bulkProgress = (done: 0, total: pending.length);
+    });
+
+    var failures = 0;
+    for (var i = 0; i < pending.length; i++) {
+      final t = pending[i];
+      final path = _resolvePath(t);
+      final ok = path != null && await _runCompression(t, path);
+      if (!ok) {
+        failures++;
+        _queuedForCompression.remove(t.id);
+      }
+      if (!mounted) return;
+      setState(() => _bulkProgress = (done: i + 1, total: pending.length));
+    }
+
+    if (!mounted) return;
+    setState(() => _bulkProgress = null);
+    await _performSearch();
+    if (!mounted) return;
+    if (failures > 0) {
+      await _showError(
+        '$failures of ${pending.length} recording(s) could not be '
+        'compressed. Those originals are unchanged.',
+      );
+    }
+  }
+
+  /// Banner shown while "Compress all" is working through the backlog.
+  Widget? _buildBulkProgress() {
+    final progress = _bulkProgress;
+    if (progress == null) return null;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              const SizedBox(
+                width: 14,
+                height: 14,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+              const SizedBox(width: 8),
+              Text(
+                'Compressing ${progress.done} of ${progress.total}...',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          LinearProgressIndicator(value: progress.done / progress.total),
+        ],
+      ),
+    );
   }
 
   /// Opens the Label/Date range/Sort filter sheet. Edits are staged in the
@@ -420,6 +602,13 @@ class _SearchScreenState extends State<SearchScreen> {
             ),
           ),
           const SizedBox(width: 8),
+          IconButton.filledTonal(
+            icon: const Icon(Icons.compress),
+            tooltip: 'Compress all',
+            // Disabled while a bulk run is already in flight.
+            onPressed: _bulkProgress == null ? _compressAll : null,
+          ),
+          const SizedBox(width: 8),
           Badge(
             isLabelVisible: _filtersActive,
             smallSize: 8,
@@ -477,14 +666,52 @@ class _SearchScreenState extends State<SearchScreen> {
                     Positioned(
                       right: 0,
                       top: 0,
-                      child: IconButton(
-                        icon: const Icon(
-                          Icons.share,
-                          color: Colors.white,
-                          size: 18,
-                        ),
-                        tooltip: 'Share',
-                        onPressed: () => _shareVideo(t),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (t.isCompressed)
+                            const Padding(
+                              padding: EdgeInsets.only(top: 12),
+                              child: Icon(
+                                Icons.check_circle,
+                                color: Colors.white,
+                                size: 16,
+                              ),
+                            )
+                          else if (_queuedForCompression.contains(t.id))
+                            const Padding(
+                              padding: EdgeInsets.only(top: 12),
+                              child: SizedBox(
+                                width: 14,
+                                height: 14,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: Colors.white,
+                                ),
+                              ),
+                            )
+                          // A recording with no end_time never finished
+                          // saving, so there is nothing to compress yet.
+                          else if (_canCompress(t))
+                            IconButton(
+                              icon: const Icon(
+                                Icons.compress,
+                                color: Colors.white,
+                                size: 18,
+                              ),
+                              tooltip: 'Compress',
+                              onPressed: () => _compressVideo(t),
+                            ),
+                          IconButton(
+                            icon: const Icon(
+                              Icons.share,
+                              color: Colors.white,
+                              size: 18,
+                            ),
+                            tooltip: 'Share',
+                            onPressed: () => _shareVideo(t),
+                          ),
+                        ],
                       ),
                     ),
                     Positioned(
@@ -603,7 +830,11 @@ class _SearchScreenState extends State<SearchScreen> {
             foregroundColor: Colors.white,
           ),
           body: Column(
-            children: [_buildSearchBar(), Expanded(child: _buildLibrary())],
+            children: [
+              _buildSearchBar(),
+              ?_buildBulkProgress(),
+              Expanded(child: _buildLibrary()),
+            ],
           ),
         ),
       ),

@@ -13,15 +13,29 @@ import 'package:sqflite/sqflite.dart' hide Transaction;
 import 'logger.dart';
 import '../models/transaction.dart';
 
-/// The four compression columns added via ALTER TABLE in ecom-py, kept here
-/// so an existing ecom-py-created database.db (which will not trigger
-/// onCreate) can be brought up to the current schema.
-const Map<String, String> _compressionColumns = {
+/// Columns added via ALTER TABLE, so a database created by an older build
+/// (or by ecom-py, which never triggers onCreate here) is brought up to the
+/// current schema.
+///
+/// `watermark_status` is new in the compression release. Until then the app
+/// tracked the *watermark* backlog in `compression_status` - the post-save
+/// pass wrote 'skipped' there - which left no column to record whether a
+/// recording had actually been compressed. The two concepts are separated
+/// by [_migrateWatermarkStatus].
+const Map<String, String> _addedColumns = {
   'compression_status': "TEXT DEFAULT 'pending'",
   'compressed_file_size_mb': 'REAL',
   'compression_ratio': 'REAL',
   'compressed_filename': 'TEXT',
+  'watermark_status': "TEXT DEFAULT 'pending'",
 };
+
+/// Marker row in [_metaTable] recording that the watermark/compression
+/// status split has already run, so it can never double-apply.
+const String _watermarkSplitKey = 'watermark_status_split';
+
+/// Tiny key/value table for migration bookkeeping.
+const String _metaTable = 'app_meta';
 
 /// Result of [AppDatabase.advancedSearch]: one page of matching rows plus
 /// the total match count (for the "Showing X of Y" footer, SRCH-08).
@@ -84,7 +98,8 @@ class AppDatabase {
               compression_status TEXT DEFAULT 'pending',
               compressed_file_size_mb REAL,
               compression_ratio REAL,
-              compressed_filename TEXT
+              compressed_filename TEXT,
+              watermark_status TEXT DEFAULT 'pending'
             )
           ''');
         },
@@ -92,31 +107,95 @@ class AppDatabase {
       ),
     );
 
-    // Backward-compat: an existing ecom-py-created database.db will not
-    // trigger onCreate. Check for the compression columns individually and
-    // ALTER TABLE ADD COLUMN any that are missing.
-    await _ensureCompressionColumns(db, logger);
+    // Backward-compat: a database created by an older build (or by
+    // ecom-py) will not trigger onCreate. Add any missing columns, then
+    // split the overloaded status column.
+    final addedWatermarkStatus = await _ensureColumns(db, logger);
+    await _migrateWatermarkStatus(db, logger, addedWatermarkStatus);
 
     return AppDatabase._(db, logger);
   }
 
-  static Future<void> _ensureCompressionColumns(
-    Database db,
-    Logger logger,
-  ) async {
+  /// Adds any missing columns from [_addedColumns]. Returns true when
+  /// `watermark_status` was one of them, i.e. this database predates the
+  /// compression release and still holds watermark state in
+  /// `compression_status`.
+  static Future<bool> _ensureColumns(Database db, Logger logger) async {
     final info = await db.rawQuery('PRAGMA table_info(transactions)');
     final existingColumns = info.map((row) => row['name'] as String).toSet();
+    var addedWatermarkStatus = false;
 
-    for (final entry in _compressionColumns.entries) {
-      if (!existingColumns.contains(entry.key)) {
-        try {
-          await db.execute(
-            'ALTER TABLE transactions ADD COLUMN ${entry.key} ${entry.value}',
-          );
-        } catch (e) {
-          logger.error('Error adding column ${entry.key}: $e');
-        }
+    for (final entry in _addedColumns.entries) {
+      if (existingColumns.contains(entry.key)) continue;
+      try {
+        await db.execute(
+          'ALTER TABLE transactions ADD COLUMN ${entry.key} ${entry.value}',
+        );
+        if (entry.key == 'watermark_status') addedWatermarkStatus = true;
+      } catch (e) {
+        logger.error('Error adding column ${entry.key}: $e');
       }
+    }
+    return addedWatermarkStatus;
+  }
+
+  /// Separates watermark state from compression state (one-time).
+  ///
+  /// Before the compression release the post-save watermark pass wrote its
+  /// progress into `compression_status` ('pending' -> 'skipped'), because
+  /// no compression ran on mobile. Now that both exist, the old values are
+  /// moved into `watermark_status` and `compression_status` is reset to
+  /// 'pending' - which is truthful, since nothing recorded by those builds
+  /// was ever compressed.
+  ///
+  /// Guarded by a marker row so it runs exactly once. [columnWasAdded] is
+  /// the fast path for the common case; the marker covers a database that
+  /// already gained the column but crashed before the backfill committed.
+  static Future<void> _migrateWatermarkStatus(
+    Database db,
+    Logger logger,
+    bool columnWasAdded,
+  ) async {
+    try {
+      await db.execute(
+        'CREATE TABLE IF NOT EXISTS $_metaTable '
+        '(key TEXT PRIMARY KEY, value TEXT)',
+      );
+      final done = await db.query(
+        _metaTable,
+        where: 'key = ?',
+        whereArgs: [_watermarkSplitKey],
+      );
+      if (done.isNotEmpty) return;
+
+      if (columnWasAdded) {
+        // Carry the old meaning across, then hand compression_status back
+        // to compression. Done in one transaction so a crash mid-way
+        // cannot leave half-migrated rows.
+        await db.transaction((txn) async {
+          await txn.rawUpdate(
+            'UPDATE transactions SET watermark_status = compression_status',
+          );
+          await txn.rawUpdate(
+            "UPDATE transactions SET compression_status = 'pending'",
+          );
+        });
+        final n = Sqflite.firstIntValue(
+              await db.rawQuery('SELECT COUNT(*) FROM transactions'),
+            ) ??
+            0;
+        logger.info(
+          'Migrated $n row(s): watermark state moved out of '
+          'compression_status',
+        );
+      }
+
+      await db.insert(_metaTable, {
+        'key': _watermarkSplitKey,
+        'value': DateTime.now().toIso8601String(),
+      });
+    } catch (e) {
+      logger.error('Error splitting watermark/compression status: $e');
     }
   }
 
@@ -237,20 +316,91 @@ class AppDatabase {
     }
   }
 
-  /// Returns completed recordings still awaiting compression
-  /// (compression_status = 'pending' AND end_time set), oldest first -
-  /// mirrors ecom-py database.py's get_pending_compressions().
-  Future<List<Transaction>> getPendingCompressions() async {
+  /// Records the outcome of the post-save watermark pass.
+  Future<void> updateWatermarkStatus(int id, String status) async {
+    try {
+      await _db.update(
+        'transactions',
+        {'watermark_status': status},
+        where: 'id = ?',
+        whereArgs: [id],
+      );
+      _logger.info('Updated watermark status for transaction $id: $status');
+    } catch (e) {
+      _logger.error('Error updating watermark status: $e');
+      rethrow;
+    }
+  }
+
+  /// Completed recordings whose post-save watermark pass never ran, oldest
+  /// first. Drives the main screen's "Watermark All" backlog button.
+  Future<List<Transaction>> getPendingWatermarks() async {
     try {
       final rows = await _db.query(
         'transactions',
-        where: "compression_status = 'pending' AND end_time IS NOT NULL",
+        where: "watermark_status = 'pending' AND end_time IS NOT NULL",
         orderBy: 'created_at ASC',
       );
       return rows.map(Transaction.fromRow).toList();
     } catch (e) {
-      _logger.error('Error fetching pending compressions: $e');
+      _logger.error('Error fetching pending watermarks: $e');
       return [];
+    }
+  }
+
+  /// Completed recordings that have not been compressed, oldest first.
+  /// Drives the library's per-tile action and "Compress all".
+  ///
+  /// A row left in 'processing' by a killed app is included: the file was
+  /// never swapped (the swap is the last step), so re-running is safe. A
+  /// 'failed' row is included too so a transient failure can be retried.
+  Future<List<Transaction>> getUncompressedRecordings() async {
+    try {
+      final rows = await _db.query(
+        'transactions',
+        where: "compression_status != 'completed' AND end_time IS NOT NULL",
+        orderBy: 'created_at ASC',
+      );
+      return rows.map(Transaction.fromRow).toList();
+    } catch (e) {
+      _logger.error('Error fetching uncompressed recordings: $e');
+      return [];
+    }
+  }
+
+  /// Records a successful compression: the file was replaced in place, so
+  /// [fileSizeMb] (the live size of the video) is updated alongside the
+  /// compression bookkeeping. Without this the library caption and
+  /// [getTotalStorageUsed] would keep reporting pre-compression sizes.
+  Future<void> completeCompression(
+    int id, {
+    required double originalSizeMb,
+    required double compressedSizeMb,
+  }) async {
+    final ratio = originalSizeMb > 0
+        ? ((originalSizeMb - compressedSizeMb) / originalSizeMb) * 100
+        : 0.0;
+    try {
+      await _db.update(
+        'transactions',
+        {
+          'compression_status': 'completed',
+          'compressed_file_size_mb': compressedSizeMb,
+          'compression_ratio': ratio,
+          'file_size_mb': compressedSizeMb,
+        },
+        where: 'id = ?',
+        whereArgs: [id],
+      );
+      _logger.info(
+        'Compressed transaction $id: '
+        '${originalSizeMb.toStringAsFixed(2)}MB -> '
+        '${compressedSizeMb.toStringAsFixed(2)}MB '
+        '(${ratio.toStringAsFixed(1)}% smaller)',
+      );
+    } catch (e) {
+      _logger.error('Error recording compression result: $e');
+      rethrow;
     }
   }
 
@@ -352,19 +502,29 @@ class AppDatabase {
     }
   }
 
-  /// Resets rows stuck in compression_status='processing' back to
-  /// 'pending' (a job that was mid-flight when the app was killed). Run at
-  /// startup so interrupted jobs reappear in the Compress All backlog.
-  Future<int> resetStuckProcessing() async {
-    final n = await _db.update(
-      'transactions',
-      {'compression_status': 'pending'},
-      where: "compression_status = 'processing'",
-    );
-    if (n > 0) {
-      _logger.info('Reset $n interrupted compression job(s) to pending');
+  /// Resets rows left mid-flight by a killed app back to 'pending' so
+  /// their work is retried. Covers both post-save passes: neither the
+  /// watermark nor the compression swap had completed, since the swap is
+  /// always the last step.
+  Future<void> resetStuckProcessing() async {
+    try {
+      final watermarks = await _db.update(
+        'transactions',
+        {'watermark_status': 'pending'},
+        where: "watermark_status = 'processing'",
+      );
+      final compressions = await _db.update(
+        'transactions',
+        {'compression_status': 'pending'},
+        where: "compression_status = 'processing'",
+      );
+      final n = watermarks + compressions;
+      if (n > 0) {
+        _logger.info('Reset $n interrupted post-save job(s) to pending');
+      }
+    } catch (e) {
+      _logger.error('Error resetting stuck jobs: $e');
     }
-    return n;
   }
 
   /// Deletes every transaction row (Settings > Clear Database). Returns the

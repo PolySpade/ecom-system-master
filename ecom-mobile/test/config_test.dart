@@ -1,8 +1,13 @@
+/// Config tests: the mobile key set, path resolution, and tolerance of a
+/// malformed settings.json.
+library;
+
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 
+import 'package:ecom_mobile/core/camera_service.dart';
 import 'package:ecom_mobile/core/config.dart';
 
 void main() {
@@ -18,38 +23,33 @@ void main() {
     }
   });
 
-  test('compression defaults mirror ecom-py settings_manager.py', () {
+  test('mobile defaults', () {
     final config = Config.loadFrom(tempDir.path);
 
-    expect(config.compressionEnabled, isTrue);
-    expect(config.compressionCodec, 'h264');
-    expect(config.compressionCrf, 23);
-    expect(config.compressionPreset, 'medium');
-    expect(config.compressionDeleteOriginal, isTrue);
-    expect(config.compressionPriority, 'below_normal');
+    expect(config.cameraFacing, CameraFacing.back);
+    expect(config.fps, 30);
+    expect(config.recordingBitrateKbps, 6000);
+    expect(config.watermarkEnabled, isTrue);
+    expect(config.keepScreenAwake, isTrue);
+    expect(config.resumeAfterInterruption, isTrue);
+    expect(config.minFreeSpaceGb, 1.0);
   });
 
-  test('settings.json compression keys deep-merge over defaults', () {
+  test('settings.json keys deep-merge over defaults', () {
     File(p.join(tempDir.path, 'settings.json')).writeAsStringSync('''
       {
-        "compression": {
-          "codec": "h265",
-          "crf": 28,
-          "delete_original": false
-        }
+        "camera": { "facing": "front" },
+        "app": { "keep_screen_awake": false }
       }
     ''');
 
     final config = Config.loadFrom(tempDir.path);
 
-    // Overridden keys.
-    expect(config.compressionCodec, 'h265');
-    expect(config.compressionCrf, 28);
-    expect(config.compressionDeleteOriginal, isFalse);
+    expect(config.cameraFacing, CameraFacing.front);
+    expect(config.keepScreenAwake, isFalse);
     // Untouched keys keep their defaults.
-    expect(config.compressionEnabled, isTrue);
-    expect(config.compressionPreset, 'medium');
-    expect(config.compressionPriority, 'below_normal');
+    expect(config.resumeAfterInterruption, isTrue);
+    expect(config.fps, 30);
   });
 
   test('malformed settings.json falls back to defaults', () {
@@ -58,8 +58,30 @@ void main() {
 
     final config = Config.loadFrom(tempDir.path);
 
-    expect(config.compressionEnabled, isTrue);
-    expect(config.compressionCrf, 23);
+    expect(config.cameraFacing, CameraFacing.back);
+    expect(config.fps, 30);
+    expect(config.keepScreenAwake, isTrue);
+  });
+
+  test('a desktop settings.json still loads (dead keys ignored)', () {
+    // A file written by the Windows/Python app: every key below is
+    // desktop-only and must neither crash nor change mobile behavior.
+    File(p.join(tempDir.path, 'settings.json')).writeAsStringSync('''
+      {
+        "video": { "codec": "XVID", "fps": 24 },
+        "camera": { "index": 2, "exposure": -7, "brightness": 200 },
+        "app": { "flask_host": "0.0.0.0", "flask_port": 5000 },
+        "compression": { "enabled": true, "crf": 28 }
+      }
+    ''');
+
+    final config = Config.loadFrom(tempDir.path);
+
+    // The one key that does apply is honored.
+    expect(config.fps, 24);
+    // The camera index is NOT reinterpreted as a facing.
+    expect(config.cameraFacing, CameraFacing.back);
+    expect(config.keepScreenAwake, isTrue);
   });
 
   test('loadFrom resolves relative storage paths against baseDir', () {

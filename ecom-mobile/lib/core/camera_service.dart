@@ -24,10 +24,32 @@ import 'file_paths.dart';
 import 'grabbed_frame.dart';
 import 'logger.dart';
 
+/// Which physical camera the station records with. Android enumerates
+/// cameras in a device-specific order, so the facing is stored rather than
+/// an index - "back" means the same lens on every phone, index 0 does not.
+enum CameraFacing {
+  back,
+  front;
+
+  /// Parses the settings.json `camera.facing` value, defaulting to [back]
+  /// for anything unrecognized (including a legacy numeric index).
+  static CameraFacing fromName(String? name) {
+    return name == 'front' ? CameraFacing.front : CameraFacing.back;
+  }
+
+  /// The [CameraDescription.lensDirection] this facing selects.
+  CameraLensDirection get lensDirection => this == CameraFacing.front
+      ? CameraLensDirection.front
+      : CameraLensDirection.back;
+
+  /// Operator-facing name for the settings UI.
+  String get displayName => this == CameraFacing.front ? 'Front' : 'Back';
+}
+
 /// Maps a configured resolution (settings.json video.resolution_width/
-/// height, the ecom-py-compatible representation) onto the camera plugin's
-/// [ResolutionPreset] ladder - camera_windows does not accept exact WxH, so
-/// the preset closest to (and covering) the requested height is used.
+/// height) onto the camera plugin's [ResolutionPreset] ladder - the plugin
+/// does not accept exact WxH, so the preset closest to (and covering) the
+/// requested height is used.
 ResolutionPreset resolutionPresetFor(int width, int height) {
   if (height <= 480) return ResolutionPreset.medium;
   if (height <= 720) return ResolutionPreset.high;
@@ -91,7 +113,7 @@ class CameraService {
   String? _targetVideoPath;
 
   // CAM-04 auto-reinit state (ports camera_handler.py's counters).
-  int _cameraIndex = 0;
+  CameraFacing _facing = CameraFacing.back;
   ResolutionPreset _resolutionPreset = ResolutionPreset.high;
   int? _fps;
   int? _videoBitrate;
@@ -108,6 +130,12 @@ class CameraService {
   Timer? _healthTimer;
   bool _disposed = false;
 
+  /// True between [releaseForBackground] and [restoreFromBackground]. While
+  /// set, the health monitor must NOT try to reopen the camera: Android
+  /// revokes camera access for background apps, so every attempt would fail
+  /// and the retry storm would race the OS when the app comes back.
+  bool _backgrounded = false;
+
   /// Cooldown between reinitialization attempts (matches ecom-py's 5.0s).
   static const Duration reinitCooldown = Duration(seconds: 5);
 
@@ -122,6 +150,29 @@ class CameraService {
   /// the camera failed; carries the salvage result (the video file was
   /// saved) so the UI can complete the DB transaction.
   void Function(StopRecordingResult result)? onRecordingSalvaged;
+
+  /// Invoked when an in-progress recording could NOT be salvaged (the
+  /// camera died hard enough that stopRecording itself failed). The UI uses
+  /// this to close out the orphaned DB transaction instead of leaving a row
+  /// with no end_time forever.
+  void Function(String? barcode, String? label, DateTime? startTime)?
+      onRecordingLost;
+
+  /// Whether the camera is intentionally released because the app is in the
+  /// background (incoming call, screen off, app switcher).
+  bool get isBackgrounded => _backgrounded;
+
+  /// The facing this service is configured to use.
+  CameraFacing get facing => _facing;
+
+  /// The remembered capture configuration [openCamera] opens with.
+  ResolutionPreset get capturePreset => _resolutionPreset;
+
+  /// Capture frame rate cap, or null for the camera's own default.
+  int? get captureFps => _fps;
+
+  /// Encoder bitrate cap in bits/second, or null for the camera default.
+  int? get captureBitrate => _videoBitrate;
 
   /// Basename of the in-progress recording; null when idle. Single source
   /// of truth for the RECORDING overlay.
@@ -169,30 +220,60 @@ class CameraService {
     return availableCameras();
   }
 
-  /// Initializes the camera at [cameraIndex]. Must be called before
+  /// Picks the [CameraDescription] matching [facing], falling back to the
+  /// first enumerated camera when the device has no lens facing that way
+  /// (e.g. a tablet with no front camera) - recording must never be blocked
+  /// by a facing preference.
+  static CameraDescription describeFacing(
+    List<CameraDescription> cameras,
+    CameraFacing facing,
+  ) {
+    for (final camera in cameras) {
+      if (camera.lensDirection == facing.lensDirection) return camera;
+    }
+    return cameras.first;
+  }
+
+  /// Initializes the camera with the given [facing]. Must be called before
   /// [buildPreview] or [startRecording]. [resolutionPreset] maps the
   /// configured resolution onto the plugin's preset ladder (see
   /// [resolutionPresetFor]); [fps] and [videoBitrate] (bits/second) cap the
-  /// capture rate and the Media Foundation encoder's bitrate - without an
-  /// explicit bitrate the camera encodes at ~15-19 Mbit/s. All values are
-  /// remembered so the CAM-04 auto-reinit path restores the same
-  /// configuration.
+  /// capture rate and the hardware encoder's bitrate - without an explicit
+  /// bitrate the camera encodes at its own (much higher) default. All
+  /// values are remembered so the CAM-04 auto-reinit and the
+  /// background-restore path restore the same configuration.
   Future<void> init(
-    int cameraIndex, {
+    CameraFacing facing, {
     ResolutionPreset resolutionPreset = ResolutionPreset.high,
     int? fps,
     int? videoBitrate,
   }) async {
-    _cameraIndex = cameraIndex;
+    // Remembered BEFORE opening, so a failed open still leaves the
+    // auto-reinit and background-restore paths aiming at the newest
+    // configuration rather than the previous one.
+    _facing = facing;
     _resolutionPreset = resolutionPreset;
     _fps = fps;
     _videoBitrate = videoBitrate;
+    await openCamera();
+  }
+
+  /// The camera-plugin half of [init], operating on the configuration
+  /// [init] just stored. This is the seam tests replace: overriding [init]
+  /// itself would also skip the bookkeeping above, so a fake service would
+  /// silently reinitialize with stale settings.
+  @protected
+  @visibleForTesting
+  Future<void> openCamera() async {
+    final facing = _facing;
+    final resolutionPreset = _resolutionPreset;
+    final fps = _fps;
+    final videoBitrate = _videoBitrate;
     final cameras = await availableCameras();
     if (cameras.isEmpty) {
       throw StateError('No cameras available');
     }
-    final index = cameraIndex < cameras.length ? cameraIndex : 0;
-    final description = cameras[index];
+    final description = describeFacing(cameras, facing);
 
     final controller = CameraController(
       description,
@@ -207,7 +288,7 @@ class CameraService {
     try {
       await controller.initialize();
     } catch (_) {
-      // camera_windows keeps the native camera registered even when
+      // The plugin keeps the native camera registered even when
       // initialize() fails partway (create succeeded, start failed).
       // Dispose the failed controller to free the device id - otherwise
       // every later attempt fails with "Camera with given device id
@@ -265,7 +346,9 @@ class CameraService {
   }
 
   Future<void> _checkCameraHealth() async {
-    if (_disposed || _reinitInProgress) return;
+    // While backgrounded the OS has taken the camera away on purpose;
+    // reopening is impossible and would only fight the system.
+    if (_disposed || _reinitInProgress || _backgrounded) return;
 
     if (isCameraHealthy) {
       _consecutiveFailures = 0;
@@ -300,12 +383,18 @@ class CameraService {
           'Camera failed while recording - attempting to salvage '
           'in-progress video',
         );
+        final lostBarcode = _currentBarcode;
+        final lostLabel = _currentLabel;
+        final lostStart = _recordingStartTime;
         try {
           final result = await stopRecording(stopMethod: 'camera_failure');
           onRecordingSalvaged?.call(result);
         } catch (e) {
           _logger.error('Could not salvage in-progress recording: $e');
           _clearRecordingState();
+          // Tell the UI so the open DB transaction is closed out rather
+          // than left with no end_time forever.
+          onRecordingLost?.call(lostBarcode, lostLabel, lostStart);
         }
       }
 
@@ -322,7 +411,7 @@ class CameraService {
       }
 
       await init(
-        _cameraIndex,
+        _facing,
         resolutionPreset: _resolutionPreset,
         fps: _fps,
         videoBitrate: _videoBitrate,
@@ -358,7 +447,7 @@ class CameraService {
   /// retry brings the camera back with the NEW configuration as soon as the
   /// device frees up (no app restart required).
   Future<void> reinitialize(
-    int cameraIndex, {
+    CameraFacing facing, {
     ResolutionPreset resolutionPreset = ResolutionPreset.high,
     int? fps,
     int? videoBitrate,
@@ -366,7 +455,7 @@ class CameraService {
     if (isRecording) {
       throw StateError('Cannot reinitialize while recording');
     }
-    _logger.info('Reinitializing camera (index $cameraIndex)');
+    _logger.info('Reinitializing camera (${facing.name} facing)');
     final monitorWasRunning = _healthTimer != null;
     try {
       await dispose();
@@ -376,7 +465,7 @@ class CameraService {
       for (var attempt = 1; ; attempt++) {
         try {
           await init(
-            cameraIndex,
+            facing,
             resolutionPreset: resolutionPreset,
             fps: fps,
             videoBitrate: videoBitrate,
@@ -396,6 +485,62 @@ class CameraService {
       if (monitorWasRunning) {
         startHealthMonitor();
       }
+    }
+  }
+
+  // -----------------------------------------------------------------
+  // App-background handling
+  // -----------------------------------------------------------------
+
+  /// Releases the camera because the app is leaving the foreground
+  /// (incoming call, screen off, app switcher). Android revokes camera
+  /// access for background apps, so holding the controller only yields a
+  /// dead device and a reinit storm; the caller is expected to have
+  /// already stopped and saved any in-progress recording.
+  ///
+  /// Never throws: backgrounding must always complete.
+  Future<void> releaseForBackground() async {
+    if (_backgrounded) return;
+    _backgrounded = true;
+    stopHealthMonitor();
+    final old = _controller;
+    _controller = null;
+    _latestFrame = null;
+    _latestFrameAt = null;
+    onCameraStateChanged?.call();
+    if (old != null) {
+      try {
+        await old.dispose();
+      } catch (e) {
+        _logger.warning('Releasing camera for background: $e');
+      }
+    }
+    _logger.info('Camera released (app backgrounded)');
+  }
+
+  /// Re-opens the camera with the same configuration after the app returns
+  /// to the foreground, restarts the health monitor, and re-arms the idle
+  /// scan stream if the scanner was armed. Rethrows if init fails, but the
+  /// health monitor is running either way so the camera still recovers on
+  /// its own.
+  Future<void> restoreFromBackground() async {
+    if (!_backgrounded) return;
+    _backgrounded = false;
+    _disposed = false;
+    _consecutiveFailures = 0;
+    try {
+      await init(
+        _facing,
+        resolutionPreset: _resolutionPreset,
+        fps: _fps,
+        videoBitrate: _videoBitrate,
+      );
+      _logger.info('Camera restored (app foregrounded)');
+      if (_scanStreamRequested) {
+        unawaited(setScanStreamEnabled(true));
+      }
+    } finally {
+      startHealthMonitor();
     }
   }
 

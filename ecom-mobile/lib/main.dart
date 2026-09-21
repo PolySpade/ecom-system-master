@@ -22,7 +22,7 @@ import 'core/database.dart';
 import 'core/logger.dart';
 import 'core/startup_cleanup.dart';
 import 'core/storage_root.dart';
-import 'core/watermark_service.dart';
+import 'core/video_processing_service.dart';
 import 'ui/main_screen.dart';
 
 /// Toggle between the two candidate global-keyboard-capture mechanisms for
@@ -76,14 +76,14 @@ Future<void> main() async {
   final cameraService = CameraService(videoRoot, logger);
   try {
     await cameraService.init(
-      config.cameraIndex,
+      config.cameraFacing,
       resolutionPreset: resolutionPresetFor(
         config.resolutionWidth,
         config.resolutionHeight,
       ),
       fps: config.fps,
-      // Cap the Media Foundation encoder (~15-19 Mbit/s uncapped) so
-      // originals are already small; 0 = camera default.
+      // Cap the hardware encoder so recordings are already small;
+      // 0 = camera default.
       videoBitrate: config.recordingBitrateKbps > 0
           ? config.recordingBitrateKbps * 1000
           : null,
@@ -114,10 +114,9 @@ Future<void> main() async {
     );
   });
 
-  // Serialized post-save watermark worker (the only re-encode on mobile -
-  // recordings are already hardware-encoded at the configured bitrate, so
-  // there is no separate compression pass).
-  final watermarkService = WatermarkService(logger);
+  // Serialized post-save FFmpeg worker: the watermark pass and library
+  // compression share one queue so two encodes never run at once.
+  final processingService = VideoProcessingService(logger);
 
   runApp(
     EcomVideoTrackerApp(
@@ -126,7 +125,7 @@ Future<void> main() async {
       barcodeHandler: barcodeHandler,
       barcodeListener: barcodeListener,
       cameraScanner: cameraScanner,
-      watermarkService: watermarkService,
+      processingService: processingService,
       videoStoragePath: videoRoot,
       minFreeSpaceGb: config.minFreeSpaceGb,
       config: config,
@@ -142,7 +141,7 @@ class EcomVideoTrackerApp extends StatefulWidget {
     required this.barcodeHandler,
     required this.barcodeListener,
     required this.cameraScanner,
-    required this.watermarkService,
+    required this.processingService,
     required this.videoStoragePath,
     required this.minFreeSpaceGb,
     required this.config,
@@ -153,7 +152,7 @@ class EcomVideoTrackerApp extends StatefulWidget {
   final BarcodeHandler barcodeHandler;
   final GlobalBarcodeListener barcodeListener;
   final CameraBarcodeScanner cameraScanner;
-  final WatermarkService watermarkService;
+  final VideoProcessingService processingService;
   final String videoStoragePath;
   final double minFreeSpaceGb;
   final Config config;
@@ -216,7 +215,7 @@ class _EcomVideoTrackerAppState extends State<EcomVideoTrackerApp> {
         barcodeHandler: widget.barcodeHandler,
         barcodeListener: widget.barcodeListener,
         cameraScanner: widget.cameraScanner,
-        watermarkService: widget.watermarkService,
+        processingService: widget.processingService,
         videoStoragePath: widget.videoStoragePath,
         minFreeSpaceGb: widget.minFreeSpaceGb,
         config: widget.config,

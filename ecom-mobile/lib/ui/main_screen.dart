@@ -11,6 +11,18 @@
 /// auto-clearing status toast (UI-03). Unlike the desktop app, the
 /// recordings list lives only in the Search screen - the main screen is
 /// the camera feed.
+///
+/// Mobile-only responsibility on top of that: Android app-lifecycle
+/// handling. The camera plugin does not manage lifecycle (it has not since
+/// 0.5.0) and Android revokes camera access the moment the app loses the
+/// foreground - an incoming call, the app switcher, or the display
+/// timeout. Left unhandled, the OS kills the recording mid-write, leaving
+/// an unfinalized (unplayable) MP4 and a transaction row with no end_time.
+/// So this screen listens for the lifecycle transition, stops and saves the
+/// recording itself while it still can, releases the camera deliberately,
+/// and re-opens it on resume with an optional one-tap resume for the
+/// interrupted barcode. See also DeviceScreen, which holds the display
+/// awake so the timeout never triggers this path in the first place.
 library;
 
 import 'dart:async';
@@ -25,11 +37,12 @@ import '../core/camera_barcode_scanner.dart';
 import '../core/camera_service.dart';
 import '../core/config.dart';
 import '../core/database.dart';
+import '../core/device_screen.dart';
 import '../core/disk_space.dart';
 import '../core/file_paths.dart';
 import '../core/scan_queue.dart';
-import '../core/watermark_service.dart';
-import 'watermark_status_indicator.dart';
+import '../core/video_processing_service.dart';
+import 'processing_status_indicator.dart';
 import 'search_screen.dart';
 import 'settings_screen.dart';
 
@@ -52,7 +65,7 @@ class MainScreen extends StatefulWidget {
     required this.barcodeHandler,
     required this.barcodeListener,
     required this.cameraScanner,
-    required this.watermarkService,
+    required this.processingService,
     required this.videoStoragePath,
     required this.minFreeSpaceGb,
     required this.config,
@@ -81,8 +94,9 @@ class MainScreen extends StatefulWidget {
   final CameraBarcodeScanner cameraScanner;
 
   /// Serialized background FFmpeg worker. Each recording gets ONE post-save
-  /// job that burns the watermark (REC-06) - the only re-encode on mobile.
-  final WatermarkService watermarkService;
+  /// job, which burns the watermark (REC-06) and, when compression is on,
+  /// encodes it smaller in the same pass.
+  final VideoProcessingService processingService;
 
   /// Resolved videos root - used by the disk guard and Open File actions.
   final String videoStoragePath;
@@ -99,7 +113,8 @@ class MainScreen extends StatefulWidget {
   State<MainScreen> createState() => _MainScreenState();
 }
 
-class _MainScreenState extends State<MainScreen> {
+class _MainScreenState extends State<MainScreen>
+    with WidgetsBindingObserver {
   final _barcodeController = TextEditingController();
   final _focusNode = FocusNode();
 
@@ -131,6 +146,18 @@ class _MainScreenState extends State<MainScreen> {
 
   bool _savingDialogVisible = false;
 
+  // --- Interruption state (incoming call / screen off / app switcher) ---
+
+  /// True between backgrounding and the next resume; guards the handlers
+  /// against Android's repeated inactive/hidden/paused deliveries.
+  bool _backgrounded = false;
+
+  /// Barcode + label of the recording an interruption cut short, so the
+  /// operator can resume it with one tap. Null when nothing was
+  /// interrupted or the prompt was dismissed.
+  String? _interruptedBarcode;
+  String? _interruptedLabel;
+
   @override
   void initState() {
     super.initState();
@@ -156,7 +183,10 @@ class _MainScreenState extends State<MainScreen> {
 
     // Refresh the recent list (status glyphs, backlog count) whenever the
     // watermark worker's queue state changes.
-    widget.watermarkService.queueStatus.addListener(_onWatermarkQueueChanged);
+    widget.processingService.queueStatus.addListener(_onWatermarkQueueChanged);
+
+    // Camera failure that could NOT be salvaged - close the orphaned row.
+    widget.cameraService.onRecordingLost = _onRecordingLost;
 
     // 1s refresh: duration ticker + storage used (UI-01/DB-03).
     _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
@@ -164,6 +194,9 @@ class _MainScreenState extends State<MainScreen> {
       if (mounted) setState(() {});
     });
 
+    // Android lifecycle: stop/save before the OS takes the camera away.
+    WidgetsBinding.instance.addObserver(this);
+    unawaited(DeviceScreen.setKeepScreenOn(widget.config.keepScreenAwake));
   }
 
   /// F2 arms the camera scan (button-armed mode). Registered as a
@@ -196,14 +229,124 @@ class _MainScreenState extends State<MainScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    unawaited(DeviceScreen.setKeepScreenOn(false));
+    widget.cameraService.onRecordingLost = null;
     HardwareKeyboard.instance.removeHandler(_handleScanHotkey);
     widget.cameraScanner.onBarcode = null;
     _ticker?.cancel();
     _statusBarTimer?.cancel();
-    widget.watermarkService.queueStatus.removeListener(_onWatermarkQueueChanged);
+    widget.processingService.queueStatus.removeListener(_onWatermarkQueueChanged);
     _barcodeController.dispose();
     _focusNode.dispose();
     super.dispose();
+  }
+
+  // ---------------------------------------------------------------------
+  // App lifecycle (incoming call / screen off / app switcher)
+  // ---------------------------------------------------------------------
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    switch (state) {
+      // On Android `inactive` is delivered from Activity.onPause - i.e. the
+      // app genuinely lost the foreground (call screen, recents, another
+      // app, screen off). It is the LAST point at which stopVideoRecording
+      // can still finalize the file, so the save happens here rather than
+      // waiting for `paused`/`hidden`, which arrive after onStop when the
+      // camera is already gone.
+      case AppLifecycleState.inactive:
+      case AppLifecycleState.hidden:
+      case AppLifecycleState.paused:
+      case AppLifecycleState.detached:
+        unawaited(_handleAppBackgrounded());
+      case AppLifecycleState.resumed:
+        unawaited(_handleAppResumed());
+    }
+  }
+
+  /// Saves any in-progress recording and hands the camera back to the OS.
+  /// Runs on the ScanQueue's serialized lane so it can never interleave
+  /// with a scan's stop-and-start already in flight.
+  Future<void> _handleAppBackgrounded() async {
+    if (_backgrounded) return;
+    _backgrounded = true;
+
+    await _scanQueue.submitAction(() async {
+      final camera = widget.cameraService;
+      if (camera.isRecording) {
+        // Remember what was recording BEFORE stopping - the service clears
+        // its current-recording state as part of the stop.
+        _interruptedBarcode = camera.currentBarcode;
+        _interruptedLabel = camera.currentLabel;
+        try {
+          // No saving dialog on this path: the app is already leaving the
+          // screen, and showing a modal would only be visible on return.
+          final result = await _stopAndSave(
+            'interrupted',
+            showProgressDialog: false,
+          );
+          _setStatusBar(
+            'Interrupted - saved ${result.filename} (${result.duration}s)',
+          );
+        } catch (e) {
+          // Best effort: the OS may already have torn the camera down.
+          _onRecordingLost(
+            _interruptedBarcode,
+            _interruptedLabel,
+            camera.recordingStartTime,
+          );
+        }
+      }
+      await camera.releaseForBackground();
+    });
+  }
+
+  /// Re-opens the camera when the app comes back to the foreground, and
+  /// re-applies the keep-awake flag (Android clears window flags across
+  /// some backgrounding paths).
+  Future<void> _handleAppResumed() async {
+    if (!_backgrounded) return;
+    _backgrounded = false;
+
+    unawaited(DeviceScreen.setKeepScreenOn(widget.config.keepScreenAwake));
+    try {
+      await widget.cameraService.restoreFromBackground();
+    } catch (e) {
+      // The health monitor is running again either way and keeps retrying;
+      // the preview shows its "reconnecting" placeholder until it lands.
+      _setStatusBar('Camera is reconnecting...');
+    }
+    if (!widget.config.resumeAfterInterruption) {
+      _interruptedBarcode = null;
+      _interruptedLabel = null;
+    }
+    if (mounted) setState(() {});
+  }
+
+  /// Starts a fresh recording for the barcode an interruption cut short.
+  /// This is a NEW file (the saved one is complete and stays as it is) -
+  /// it goes through the same scan path as any other barcode, so labels,
+  /// the disk guard, and the DB row all behave identically.
+  void _resumeInterrupted() {
+    final barcode = _interruptedBarcode;
+    if (barcode == null) return;
+    final label = _interruptedLabel;
+    setState(() {
+      _interruptedBarcode = null;
+      _interruptedLabel = null;
+      if (label != null && _kLabelOptions.contains(label)) {
+        _selectedLabel = label;
+      }
+    });
+    _handleScannedBarcode(barcode);
+  }
+
+  void _dismissInterrupted() {
+    setState(() {
+      _interruptedBarcode = null;
+      _interruptedLabel = null;
+    });
   }
 
   // ---------------------------------------------------------------------
@@ -235,12 +378,44 @@ class _MainScreenState extends State<MainScreen> {
     await _refreshWatermarkBacklog();
   }
 
+  /// The camera died hard enough that the recording could not be stopped
+  /// cleanly. The video file is whatever the encoder managed to flush, but
+  /// the DB row must not be left open forever - close it out with a
+  /// duration measured from the start time and a stop_method that says
+  /// what happened, and offer the barcode for a resume.
+  void _onRecordingLost(String? barcode, String? label, DateTime? startTime) {
+    final transactionId = _currentTransactionId;
+    _currentTransactionId = null;
+    if (transactionId != null) {
+      final duration = startTime == null
+          ? 0
+          : DateTime.now().difference(startTime).inSeconds;
+      unawaited(
+        widget.database
+            .completeTransaction(
+              transactionId,
+              durationSeconds: duration,
+              fileSizeMb: 0,
+              stopMethod: 'interrupted',
+            )
+            .then((_) => _refreshWatermarkBacklog()),
+      );
+    }
+    if (barcode != null) {
+      _interruptedBarcode = barcode;
+      _interruptedLabel = label;
+    }
+    if (mounted) {
+      _setStatusBar('Recording interrupted - camera was taken by the system');
+    }
+  }
+
   // ---------------------------------------------------------------------
   // Data refresh
   // ---------------------------------------------------------------------
 
   Future<void> _refreshWatermarkBacklog() async {
-    final pending = await widget.database.getPendingCompressions();
+    final pending = await widget.database.getPendingWatermarks();
     if (!mounted) return;
     setState(() {
       _pendingWatermarkCount = pending
@@ -259,7 +434,7 @@ class _MainScreenState extends State<MainScreen> {
   /// done (no encode is needed on mobile - recordings are already at the
   /// configured bitrate).
   Future<void> _watermarkPendingRecordings() async {
-    final pending = await widget.database.getPendingCompressions();
+    final pending = await widget.database.getPendingWatermarks();
     var queued = 0;
     var missing = 0;
     for (final t in pending) {
@@ -278,17 +453,27 @@ class _MainScreenState extends State<MainScreen> {
       final start = DateTime.tryParse(t.startTime);
       if (widget.config.watermarkEnabled && start != null) {
         unawaited(
-          widget.watermarkService
-              .enqueue(WatermarkJob(
+          widget.processingService
+              .enqueuePostSave(PostSaveJob(
                 videoPath: path,
                 barcode: t.barcode,
                 label: t.label,
                 recordingStart: start,
+                // Backlog watermarking only - compression has its own
+                // action in the library and must not silently ride along.
+                crf: kWatermarkOnlyCrf,
               ))
-              .then((_) => _markPostProcessDone(t.id)),
+              .then(
+                (outcome) => _markPostProcessDone(
+                  t.id,
+                  outcome == ProcessingOutcome.completed
+                      ? 'completed'
+                      : 'failed',
+                ),
+              ),
         );
       } else {
-        await _markPostProcessDone(t.id);
+        await _markPostProcessDone(t.id, 'skipped');
       }
       queued++;
     }
@@ -302,10 +487,13 @@ class _MainScreenState extends State<MainScreen> {
     await _refreshWatermarkBacklog();
   }
 
-  /// Marks a recording's post-save pass as done. 'skipped' keeps the
-  /// desktop DB schema semantics honest: no compression ran on mobile.
-  Future<void> _markPostProcessDone(int transactionId) async {
-    await widget.database.updateCompressionStatus(transactionId, 'skipped');
+  /// Records the outcome of a recording's post-save watermark pass.
+  /// Compression state is tracked separately, on compression_status.
+  Future<void> _markPostProcessDone(
+    int transactionId, [
+    String status = 'completed',
+  ]) async {
+    await widget.database.updateWatermarkStatus(transactionId, status);
     if (mounted) await _refreshWatermarkBacklog();
   }
 
@@ -320,6 +508,9 @@ class _MainScreenState extends State<MainScreen> {
   // ---------------------------------------------------------------------
 
   void _setStatusBar(String message) {
+    // The interruption path can reach here while the app is being torn
+    // down (AppLifecycleState.detached), where setState would throw.
+    if (!mounted) return;
     _statusBarTimer?.cancel();
     setState(() => _statusBarText = message);
     _statusBarTimer = Timer(const Duration(seconds: 5), () {
@@ -510,8 +701,11 @@ class _MainScreenState extends State<MainScreen> {
   /// Stops the active recording behind the non-dismissible saving dialog,
   /// completes the DB row, and enqueues the post-save watermark job
   /// (non-blocking: the next scan does not wait for FFmpeg).
-  Future<StopRecordingResult> _stopAndSave(String stopMethod) async {
-    _showSavingDialog();
+  Future<StopRecordingResult> _stopAndSave(
+    String stopMethod, {
+    bool showProgressDialog = true,
+  }) async {
+    if (showProgressDialog) _showSavingDialog();
     try {
       final stopResult = await widget.cameraService.stopRecording(
         stopMethod: stopMethod,
@@ -529,7 +723,7 @@ class _MainScreenState extends State<MainScreen> {
       _enqueuePostProcess(stopResult, transactionId);
       return stopResult;
     } finally {
-      _closeSavingDialog();
+      if (showProgressDialog) _closeSavingDialog();
     }
   }
 
@@ -542,21 +736,72 @@ class _MainScreenState extends State<MainScreen> {
   void _enqueuePostProcess(StopRecordingResult stopResult, int? transactionId) {
     if (transactionId == null) return;
 
+    final watermark = widget.config.watermarkEnabled;
+    final compress = widget.config.compressionEnabled;
+
     _sessionQueuedWatermarkIds.add(transactionId);
-    if (!widget.config.watermarkEnabled) {
-      unawaited(_markPostProcessDone(transactionId));
+    if (!watermark && !compress) {
+      // Nothing to run: the recording is already at its final quality.
+      unawaited(_markPostProcessDone(transactionId, 'skipped'));
       return;
     }
 
+    // ONE encode covers both. With compression on, its CRF replaces the
+    // watermark-only CRF, so turning compression on costs no extra pass.
+    final crf = compress ? widget.config.compressionCrf : kWatermarkOnlyCrf;
+    final sizeBeforeMb = stopResult.fileSizeMb;
+
     unawaited(
-      widget.watermarkService
-          .enqueue(WatermarkJob(
+      widget.processingService
+          .enqueuePostSave(PostSaveJob(
             videoPath: stopResult.videoPath,
             barcode: stopResult.barcode,
             label: stopResult.label,
             recordingStart: stopResult.startTime,
+            watermark: watermark,
+            crf: crf,
           ))
-          .then((_) => _markPostProcessDone(transactionId)),
+          .then(
+            (outcome) => _recordPostSaveOutcome(
+              transactionId,
+              outcome,
+              watermarked: watermark,
+              compressed: compress,
+              videoPath: stopResult.videoPath,
+              sizeBeforeMb: sizeBeforeMb,
+            ),
+          ),
+    );
+  }
+
+  /// Writes back both statuses after the single post-save encode. The pass
+  /// either succeeded for both purposes or for neither, since it is one
+  /// FFmpeg run.
+  Future<void> _recordPostSaveOutcome(
+    int transactionId,
+    ProcessingOutcome outcome, {
+    required bool watermarked,
+    required bool compressed,
+    required String videoPath,
+    required double sizeBeforeMb,
+  }) async {
+    final ok = outcome == ProcessingOutcome.completed;
+
+    if (watermarked) {
+      await _markPostProcessDone(transactionId, ok ? 'completed' : 'failed');
+    } else {
+      await _markPostProcessDone(transactionId, 'skipped');
+    }
+
+    if (!compressed) return;
+    if (!ok) {
+      await widget.database.updateCompressionStatus(transactionId, 'failed');
+      return;
+    }
+    await widget.database.completeCompression(
+      transactionId,
+      originalSizeMb: sizeBeforeMb,
+      compressedSizeMb: fileSizeMb(videoPath),
     );
   }
 
@@ -656,6 +901,7 @@ class _MainScreenState extends State<MainScreen> {
     ).push(MaterialPageRoute<void>(builder: (context) => screen));
     widget.barcodeListener.onBarcodeScanned = _handleScannedBarcode;
     _reclaimRootFocus();
+    unawaited(DeviceScreen.setKeepScreenOn(widget.config.keepScreenAwake));
     if (mounted) setState(() {});
   }
 
@@ -669,6 +915,8 @@ class _MainScreenState extends State<MainScreen> {
         // actually saved elsewhere.
         database: widget.database,
         videoStoragePath: widget.videoStoragePath,
+        processingService: widget.processingService,
+        config: widget.config,
       ),
     );
   }
@@ -679,6 +927,7 @@ class _MainScreenState extends State<MainScreen> {
         settingsManager: widget.config.settingsManager,
         cameraService: widget.cameraService,
         database: widget.database,
+        resolvedVideoRoot: widget.videoStoragePath,
       ),
     );
   }
@@ -823,8 +1072,12 @@ class _MainScreenState extends State<MainScreen> {
   /// left to anchor it to in the whole-screen-preview design.
   Widget? _buildStatusToast() {
     if (_statusBarText == 'Ready') return null;
+    // Sits below the interruption banner when one is up, so the two do not
+    // stack on top of each other in the same slot.
+    final bannerVisible =
+        _interruptedBarcode != null && !widget.cameraService.isRecording;
     return Positioned(
-      top: MediaQuery.paddingOf(context).top + 56,
+      top: MediaQuery.paddingOf(context).top + (bannerVisible ? 120 : 56),
       left: 12,
       right: 12,
       child: Material(
@@ -842,9 +1095,84 @@ class _MainScreenState extends State<MainScreen> {
     );
   }
 
+  /// Banner shown after an interruption (incoming call, app switcher,
+  /// screen off) saved a recording early. Resume starts a NEW recording
+  /// for the same barcode - the interrupted file is complete and keeps its
+  /// own row; this is not a "continue writing to that file" (Android gives
+  /// no way to reopen a finalized MP4 for appending).
+  Widget? _buildInterruptedBanner() {
+    final barcode = _interruptedBarcode;
+    if (barcode == null || widget.cameraService.isRecording) return null;
+
+    return Positioned(
+      left: 12,
+      right: 12,
+      top: MediaQuery.paddingOf(context).top + 56,
+      child: Material(
+        color: Colors.orange.shade900,
+        borderRadius: BorderRadius.circular(8),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
+          child: Row(
+            children: [
+              const Icon(Icons.pause_circle_filled,
+                  color: Colors.white, size: 20),
+              const SizedBox(width: 8),
+              // The barcode is the part the operator needs to read, so it
+              // gets the space: the explanation is short enough to fit
+              // beside it on a phone-width banner.
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      barcode,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.bold,
+                      ),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    const Text(
+                      'Interrupted - saved',
+                      style: TextStyle(color: Colors.white70, fontSize: 11),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 4),
+              TextButton(
+                onPressed: _resumeInterrupted,
+                style: TextButton.styleFrom(
+                  foregroundColor: Colors.white,
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                ),
+                child: const Text('Resume'),
+              ),
+              IconButton(
+                onPressed: _dismissInterrupted,
+                tooltip: 'Dismiss',
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.close, color: Colors.white70, size: 20),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   /// FAB that shows/hides [_buildControlPanel], so the operator can get an
   /// unobstructed view of the full-screen feed on demand.
-  Widget _buildControlsToggle() {
+  Widget? _buildControlsToggle() {
+    // Only while collapsed: when the panel is open it covers this corner,
+    // and the FAB would sit on top of the Stop button - the one control
+    // that must never be hard to hit. The panel's own drag handle
+    // collapses it.
+    if (_controlsExpanded) return null;
     return Positioned(
       right: 16,
       // Rises above the soft keyboard (viewInsets.bottom) instead of being
@@ -876,7 +1204,7 @@ class _MainScreenState extends State<MainScreen> {
   /// Floating control panel: Video Label + barcode entry + Stop/Scan
   /// buttons, plus a condensed status line (recording state, MM:SS
   /// duration, storage used (DB-03), and the live watermark queue via
-  /// [WatermarkStatusIndicator]) - the recording overlay on the preview
+  /// [ProcessingStatusIndicator]) - the recording overlay on the preview
   /// already shows the filename/label, so this only adds duration/storage.
   /// Toggled by [_buildControlsToggle].
   Widget _buildControlPanel() {
@@ -958,9 +1286,7 @@ class _MainScreenState extends State<MainScreen> {
                   ],
                 ),
                 const SizedBox(height: 6),
-                WatermarkStatusIndicator(
-                  watermarkService: widget.watermarkService,
-                ),
+                ProcessingStatusIndicator(service: widget.processingService),
                 // Backlog tracker: older recordings whose post-save
                 // watermark pass never ran (app killed mid-pass, watermark
                 // disabled, ...).
@@ -1099,9 +1425,10 @@ class _MainScreenState extends State<MainScreen> {
             _buildPreviewArea(),
             ?_buildRecordingOverlay(),
             _buildTopBar(),
+            ?_buildInterruptedBanner(),
             ?_buildStatusToast(),
             if (_controlsExpanded) _buildControlPanel(),
-            _buildControlsToggle(),
+            ?_buildControlsToggle(),
           ],
         ),
       ),

@@ -1,12 +1,15 @@
 /// Settings Screen - tabbed settings editor (SET-02..05, SET-07, SET-08).
 ///
-/// Behavioral port of ecom-py/app_gui.py's SettingsDialog: Video / Camera /
-/// Storage tabs, Reset to Defaults / Cancel / Save & Apply buttons, and an
-/// async camera reinitialization with a progress dialog when
-/// capture-affecting settings change. The Compression tab is Phase 3 scope
-/// (SET-06) and the Web App tab does not apply to the Flutter port (the
-/// 'app' settings category is preserved untouched in settings.json for
-/// ecom-py compatibility).
+/// Mobile settings only. Every control here maps to a key something
+/// actually reads on Android; the desktop app's Flask/compression/OpenCV
+/// capture knobs and the fourcc codec picker were removed along with their
+/// settings.json keys (see SettingsManager.legacyDesktopKeys), because the
+/// camera plugin exposes none of them and no compression pass runs on
+/// mobile.
+///
+/// Save & Apply persists through SettingsManager and, when a
+/// capture-affecting value changed, reinitializes the camera behind a
+/// progress dialog (SET-08).
 library;
 
 import 'dart:io';
@@ -18,35 +21,28 @@ import 'package:share_plus/share_plus.dart';
 
 import '../core/camera_service.dart';
 import '../core/database.dart';
+import '../core/device_screen.dart';
 import '../core/settings_manager.dart';
+import '../core/video_processing_service.dart';
 
-/// Resolution presets, matching SettingsDialog.RESOLUTION_PRESETS.
-const List<(String, int, int)> _kResolutionPresets = [
-  ('640x480', 640, 480),
+/// Resolution presets. These map 1:1 onto the camera plugin's
+/// [ResolutionPreset] ladder (480p/720p/1080p/2160p) - offering values in
+/// between (e.g. 1440p) would be a lie, since two of them would resolve to
+/// the same preset.
+const List<(String, int, int)> kResolutionPresets = [
+  ('640x480 (SD)', 640, 480),
   ('1280x720 (HD)', 1280, 720),
   ('1920x1080 (Full HD)', 1920, 1080),
-  ('2560x1440 (2K)', 2560, 1440),
   ('3840x2160 (4K)', 3840, 2160),
 ];
 
-/// Codec options, matching SettingsDialog.CODEC_OPTIONS. The setting is
-/// persisted for ecom-py parity (SET-03); the Windows capture backend
-/// (Media Foundation via camera_windows) chooses the actual encoder.
-const List<(String, String)> _kCodecOptions = [
-  ('MP4V (Recommended)', 'mp4v'),
-  ('H264', 'avc1'),
-  ('XVID', 'XVID'),
-  ('MJPEG', 'MJPG'),
-];
-
 /// FPS options, matching SettingsDialog.FPS_OPTIONS (SET-02).
-const List<int> _kFpsOptions = [15, 24, 30, 60];
+const List<int> kFpsOptions = [15, 24, 30, 60];
 
-/// Recording bitrate options in kbit/s (0 = camera default, which on this
-/// hardware means ~15-19 Mbit/s from the Media Foundation encoder). New
-/// setting for the port - lets originals come out small enough that
-/// post-compression is optional.
-const List<(String, int)> _kBitrateOptions = [
+/// Recording bitrate options in kbit/s (0 = let the phone's encoder pick,
+/// which produces much larger files). Caps the hardware encoder so
+/// recordings are small straight out of the camera.
+const List<(String, int)> kBitrateOptions = [
   ('2 Mbit/s (smallest)', 2000),
   ('4 Mbit/s', 4000),
   ('6 Mbit/s (recommended)', 6000),
@@ -55,12 +51,37 @@ const List<(String, int)> _kBitrateOptions = [
   ('Camera default (largest)', 0),
 ];
 
+/// The public Movies collection - gallery-visible, USB-copyable, and it
+/// survives an app uninstall. Matches SettingsManager's storage default.
+const String kPublicVideoPath = '/storage/emulated/0/Movies/EcomTracker';
+
+/// App-private storage, stored relative so Config resolves it against the
+/// app documents dir. Always writable, but invisible to the gallery and
+/// deleted with the app.
+const String kPrivateVideoPath = 'videos';
+
+/// Where recordings are written.
+enum VideoLocation { gallery, appPrivate, custom }
+
+/// Classifies a stored `storage.video_path` into one of the two offered
+/// choices, or [VideoLocation.custom] for a hand-edited settings.json value
+/// (which the UI then leaves untouched rather than silently rewriting).
+VideoLocation videoLocationFor(String path) {
+  final normalized = path.trim();
+  if (normalized == kPublicVideoPath) return VideoLocation.gallery;
+  if (normalized == kPrivateVideoPath || normalized.isEmpty) {
+    return VideoLocation.appPrivate;
+  }
+  return VideoLocation.custom;
+}
+
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({
     super.key,
     required this.settingsManager,
     required this.cameraService,
     required this.database,
+    this.resolvedVideoRoot,
   });
 
   final SettingsManager settingsManager;
@@ -71,6 +92,13 @@ class SettingsScreen extends StatefulWidget {
   /// user-relocatable.
   final AppDatabase database;
 
+  /// The folder recordings are ACTUALLY being written to this session -
+  /// which may be the app-private fallback rather than the configured
+  /// path, if the public Movies collection was not writable at startup
+  /// (see storage_root.dart). Shown read-only so the operator can tell the
+  /// two apart.
+  final String? resolvedVideoRoot;
+
   @override
   State<SettingsScreen> createState() => _SettingsScreenState();
 }
@@ -79,27 +107,29 @@ class _SettingsScreenState extends State<SettingsScreen> {
   // --- Video tab state ---
   late String _resolutionPreset;
   late int _fps;
-  late String _codec;
   late int _bitrateKbps;
+  late bool _watermarkEnabled;
+  late bool _compressionEnabled;
+  late CompressionQuality _compressionQuality;
 
   // --- Camera tab state ---
   List<CameraDescription> _cameras = [];
-  bool _refreshingCameras = false;
-  late int _cameraIndex;
+  bool _loadingCameras = true;
+  late CameraFacing _facing;
 
   // --- Storage tab state ---
-  late final TextEditingController _videoPathController;
-  late final TextEditingController _logPathController;
+  late VideoLocation _videoLocation;
+  late String _customVideoPath;
 
-  // --- Watermark tab state ---
-  late bool _watermarkEnabled;
+  // --- Device tab state ---
+  late bool _keepScreenAwake;
+  late bool _resumeAfterInterruption;
 
   // Snapshot of capture-affecting values at open time, for deciding
   // whether Save & Apply must reinitialize the camera (SET-08).
-  late final int _originalCameraIndex;
+  late final CameraFacing _originalFacing;
   late final String _originalResolutionPreset;
   late final int _originalFps;
-  late final String _originalCodec;
   late final int _originalBitrateKbps;
 
   @override
@@ -108,93 +138,77 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final sm = widget.settingsManager;
 
     final (width, height) = sm.getVideoResolution();
-    _resolutionPreset = _presetNameFor(width, height);
-    _fps = _kFpsOptions.contains(sm.getVideoFps()) ? sm.getVideoFps() : 30;
-    _codec = _codecNameFor(sm.getVideoCodec());
+    _resolutionPreset = presetNameFor(width, height);
+    _fps = kFpsOptions.contains(sm.getVideoFps()) ? sm.getVideoFps() : 30;
     final storedBitrate =
         (sm.get('video', 'recording_bitrate_kbps', 6000)! as num).toInt();
-    _bitrateKbps = _kBitrateOptions.any((o) => o.$2 == storedBitrate)
+    _bitrateKbps = kBitrateOptions.any((o) => o.$2 == storedBitrate)
         ? storedBitrate
         : 6000;
+    _watermarkEnabled = sm.get('video', 'watermark_enabled', true)! as bool;
+    _compressionEnabled = sm.getCompressionEnabled();
+    _compressionQuality = CompressionQuality.forCrf(sm.getCompressionCrf());
 
-    _cameraIndex = sm.getCameraIndex();
+    _facing = CameraFacing.fromName(sm.getCameraFacing());
 
-    _videoPathController =
-        TextEditingController(text: sm.get('storage', 'video_path') as String? ?? 'videos');
-    _logPathController = TextEditingController(
-        text: sm.get('storage', 'log_path') as String? ?? 'logs');
+    _customVideoPath = sm.get('storage', 'video_path') as String? ?? '';
+    _videoLocation = videoLocationFor(_customVideoPath);
 
-    _originalCameraIndex = _cameraIndex;
+    _keepScreenAwake = sm.getKeepScreenAwake();
+    _resumeAfterInterruption = sm.getResumeAfterInterruption();
+
+    _originalFacing = _facing;
     _originalResolutionPreset = _resolutionPreset;
     _originalFps = _fps;
-    _originalCodec = _codec;
     _originalBitrateKbps = _bitrateKbps;
 
-    _watermarkEnabled =
-        sm.get('video', 'watermark_enabled', true)! as bool;
-
-    _refreshCameras();
+    _loadCameras();
   }
 
-  @override
-  void dispose() {
-    _videoPathController.dispose();
-    _logPathController.dispose();
-    super.dispose();
-  }
-
-  static String _presetNameFor(int width, int height) {
-    for (final (name, w, h) in _kResolutionPresets) {
+  static String presetNameFor(int width, int height) {
+    for (final (name, w, h) in kResolutionPresets) {
       if (w == width && h == height) return name;
     }
     return '1280x720 (HD)';
   }
 
-  static String _codecNameFor(String codec) {
-    for (final (name, value) in _kCodecOptions) {
-      if (value == codec) return name;
-    }
-    return 'MP4V (Recommended)';
-  }
-
   (int, int) get _selectedResolution {
-    for (final (name, w, h) in _kResolutionPresets) {
+    for (final (name, w, h) in kResolutionPresets) {
       if (name == _resolutionPreset) return (w, h);
     }
     return (1280, 720);
   }
 
-  String get _selectedCodec {
-    for (final (name, value) in _kCodecOptions) {
-      if (name == _codec) return value;
+  String get _selectedVideoPath => switch (_videoLocation) {
+        VideoLocation.gallery => kPublicVideoPath,
+        VideoLocation.appPrivate => kPrivateVideoPath,
+        VideoLocation.custom => _customVideoPath,
+      };
+
+  /// Android's camera list is fixed for the life of the device, so this
+  /// runs once at open time - there is no "refresh" to do (that button was
+  /// a desktop leftover, where a USB webcam can be plugged in mid-session).
+  Future<void> _loadCameras() async {
+    List<CameraDescription> cameras;
+    try {
+      cameras = await CameraService.listCameras();
+    } catch (_) {
+      cameras = [];
     }
-    return 'mp4v';
+    if (!mounted) return;
+    setState(() {
+      _cameras = cameras;
+      _loadingCameras = false;
+    });
   }
 
-  /// Non-blocking camera enumeration for the dropdown (the plugin call is
-  /// async; the UI shows a spinner while it runs).
-  Future<void> _refreshCameras() async {
-    setState(() => _refreshingCameras = true);
-    try {
-      final cameras = await CameraService.listCameras();
-      if (!mounted) return;
-      setState(() {
-        _cameras = cameras;
-        _refreshingCameras = false;
-      });
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _cameras = [];
-        _refreshingCameras = false;
-      });
-    }
-  }
+  bool _hasFacing(CameraFacing facing) =>
+      _cameras.any((c) => c.lensDirection == facing.lensDirection);
 
   // --- Tabs ---
 
-  /// One-press performance presets (Video tab). They only fill the form
-  /// fields - Save & Apply still confirms and applies, so a mis-press is
+  /// One-press quality presets (Video tab). They only fill the form fields
+  /// - Save & Apply still confirms and applies, so a mis-press is
   /// reversible with Cancel.
   void _applyQuickPreset({
     required String name,
@@ -225,10 +239,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
           runSpacing: 8,
           children: [
             FilledButton.tonalIcon(
-              icon: const Icon(Icons.speed),
-              label: const Text('Low-end PC'),
+              icon: const Icon(Icons.battery_saver),
+              label: const Text('Save space'),
               onPressed: () => _applyQuickPreset(
-                name: 'Low-end PC',
+                name: 'Save space',
                 resolutionPreset: '1280x720 (HD)',
                 fps: 30,
                 bitrateKbps: 4000,
@@ -258,8 +272,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
         const SizedBox(height: 4),
         Text(
-          'Low-end PC: 720p, 30 FPS, 4 Mbit/s - use this if the preview '
-          'or recordings lag on weaker devices.',
+          'Save space: 720p, 30 FPS, 4 Mbit/s - use this on an older phone '
+          'or when storage is tight.',
           style: TextStyle(fontSize: 11, color: Colors.grey.shade600),
         ),
         const Divider(height: 24),
@@ -277,12 +291,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
           // (a FormField ignores a changed initialValue on rebuild).
           key: ValueKey('resolution-$_resolutionPreset'),
           initialValue: _resolutionPreset,
+          isExpanded: true,
           decoration: const InputDecoration(
             labelText: 'Resolution',
             border: OutlineInputBorder(),
           ),
           items: [
-            for (final (name, _, _) in _kResolutionPresets)
+            for (final (name, _, _) in kResolutionPresets)
               DropdownMenuItem(value: name, child: Text(name)),
           ],
           onChanged: (value) =>
@@ -290,8 +305,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
         const SizedBox(height: 4),
         Text(
-          'Note: the Windows capture backend maps the resolution to its '
-          'nearest supported preset.',
+          'The phone records at the nearest mode its camera supports. Not '
+          'every phone offers 4K on the front camera.',
           style: TextStyle(fontSize: 11, color: Colors.grey.shade600),
         ),
         const SizedBox(height: 16),
@@ -304,7 +319,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             border: OutlineInputBorder(),
           ),
           items: [
-            for (final (name, kbps) in _kBitrateOptions)
+            for (final (name, kbps) in kBitrateOptions)
               DropdownMenuItem(value: kbps, child: Text(name)),
           ],
           onChanged: (value) =>
@@ -312,9 +327,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
         const SizedBox(height: 4),
         Text(
-          'Caps the camera encoder so recordings are small straight from '
-          'the camera. At 6 Mbit/s an hour of video is ~2.7 GB before '
-          'compression; the camera default writes ~15-19 Mbit/s.',
+          'Caps the phone\'s hardware encoder, so recordings are small '
+          'straight from the camera. At 6 Mbit/s an hour of video is '
+          '~2.7 GB. There is no separate compression step on mobile.',
           style: TextStyle(fontSize: 11, color: Colors.grey.shade600),
         ),
         const SizedBox(height: 16),
@@ -323,108 +338,122 @@ class _SettingsScreenState extends State<SettingsScreen> {
         const SizedBox(height: 8),
         SegmentedButton<int>(
           segments: [
-            for (final fps in _kFpsOptions)
-              ButtonSegment(value: fps, label: Text('$fps FPS')),
+            for (final fps in kFpsOptions)
+              ButtonSegment(value: fps, label: Text('$fps')),
           ],
           selected: {_fps},
+          showSelectedIcon: false,
           onSelectionChanged: (selection) =>
               setState(() => _fps = selection.first),
         ),
-        const SizedBox(height: 16),
-        DropdownButtonFormField<String>(
-          initialValue: _codec,
-          decoration: const InputDecoration(
-            labelText: 'Video Codec',
-            border: OutlineInputBorder(),
+        const Divider(height: 32),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Burn watermark into videos'),
+          subtitle: const Text(
+            'Timestamp, label, and barcode overlaid on the saved file '
+            '(runs in the background after each recording saves)',
           ),
-          items: [
-            for (final (name, _) in _kCodecOptions)
-              DropdownMenuItem(value: name, child: Text(name)),
-          ],
-          onChanged: (value) => setState(() => _codec = value ?? _codec),
+          value: _watermarkEnabled,
+          onChanged: (v) => setState(() => _watermarkEnabled = v),
         ),
-        const SizedBox(height: 4),
         Text(
-          'Persisted for ecom-py parity; the Windows capture backend '
-          '(Media Foundation) selects the actual recording encoder. '
-          'Higher resolution and FPS require more storage.',
+          'FFmpeg is built into the app, so no external install is needed.',
           style: TextStyle(fontSize: 11, color: Colors.grey.shade600),
         ),
+        const Divider(height: 32),
+        ..._buildCompressionSection(),
       ],
     );
   }
 
-  /// camera_windows appends the raw device path to the friendly name
-  /// (e.g. "4k Camera <\\?\usb#vid_..&pid_..#..{guid}\global>"); show only
-  /// the human-readable part, matching ecom-py's camera list (SET-02).
-  static String _cameraDisplayName(String rawName) {
-    final cut = rawName.indexOf(' <');
-    return cut > 0 ? rawName.substring(0, cut) : rawName;
+  /// Compression controls (Video tab). Deliberately placed directly under
+  /// the watermark switch, because the two share ONE encode: with the
+  /// watermark on, turning compression on costs no extra processing time,
+  /// it only changes the quality that pass targets.
+  List<Widget> _buildCompressionSection() {
+    return [
+      const Text('Compression', style: TextStyle(fontWeight: FontWeight.bold)),
+      SwitchListTile(
+        contentPadding: EdgeInsets.zero,
+        title: const Text('Compress videos automatically after recording'),
+        subtitle: Text(
+          _watermarkEnabled
+              ? 'Free: the watermark pass already re-encodes each '
+                  'recording, so this only changes the quality it targets.'
+              : 'Adds one background encode per recording.',
+        ),
+        value: _compressionEnabled,
+        onChanged: (v) => setState(() => _compressionEnabled = v),
+      ),
+      const SizedBox(height: 8),
+      const Text('Quality:', style: TextStyle(fontWeight: FontWeight.bold)),
+      RadioGroup<CompressionQuality>(
+        groupValue: _compressionQuality,
+        onChanged: (v) => setState(() => _compressionQuality = v!),
+        child: Column(
+          children: [
+            for (final q in CompressionQuality.values)
+              RadioListTile<CompressionQuality>(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                value: q,
+                title: Text(q.label),
+                subtitle: Text(q.savingHint),
+              ),
+          ],
+        ),
+      ),
+      const SizedBox(height: 4),
+      Text(
+        'Compressed videos replace the originals. Already-recorded videos '
+        'are not touched - use Compress in the video library for those.',
+        style: TextStyle(fontSize: 11, color: Colors.grey.shade600),
+      ),
+    ];
   }
 
   Widget _buildCameraTab() {
-    final cameraItems = <DropdownMenuItem<int>>[
-      for (var i = 0; i < _cameras.length; i++)
-        DropdownMenuItem(
-          value: i,
-          child: Text(
-            '${_cameraDisplayName(_cameras[i].name)} (Index $i)',
-            overflow: TextOverflow.ellipsis,
-          ),
-        ),
-    ];
-    final selectedCameraIndex =
-        _cameraIndex < _cameras.length ? _cameraIndex : null;
-
+    // The facing choice never depends on enumeration succeeding, so the
+    // control renders immediately and only the informational line below
+    // waits for availableCameras().
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
-        Row(
-          children: [
-            Expanded(
-              child: _refreshingCameras
-                  ? const InputDecorator(
-                      decoration: InputDecoration(
-                        labelText: 'Select Camera',
-                        border: OutlineInputBorder(),
-                      ),
-                      child: Row(
-                        children: [
-                          SizedBox(
-                            width: 16,
-                            height: 16,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          ),
-                          SizedBox(width: 8),
-                          Text('Refreshing cameras...'),
-                        ],
-                      ),
-                    )
-                  : DropdownButtonFormField<int>(
-                      key: ValueKey(_cameras.length),
-                      initialValue: selectedCameraIndex,
-                      isExpanded: true,
-                      decoration: const InputDecoration(
-                        labelText: 'Select Camera',
-                        border: OutlineInputBorder(),
-                      ),
-                      hint: const Text('No cameras detected'),
-                      items: cameraItems,
-                      onChanged: (value) =>
-                          setState(() => _cameraIndex = value ?? _cameraIndex),
-                    ),
-            ),
-            const SizedBox(width: 8),
-            OutlinedButton.icon(
-              onPressed: _refreshingCameras ? null : _refreshCameras,
-              icon: const Icon(Icons.refresh),
-              label: const Text('Refresh Cameras'),
-            ),
+        const Text('Record with:',
+            style: TextStyle(fontWeight: FontWeight.bold)),
+        const SizedBox(height: 8),
+        SegmentedButton<CameraFacing>(
+          segments: [
+            for (final facing in CameraFacing.values)
+              ButtonSegment(
+                value: facing,
+                icon: Icon(facing == CameraFacing.front
+                    ? Icons.photo_camera_front
+                    : Icons.photo_camera_back),
+                label: Text('${facing.displayName} camera'),
+                // Only disable a facing this phone genuinely lacks; when
+                // enumeration failed entirely, leave both selectable
+                // rather than locking the operator out of the setting.
+                enabled: _cameras.isEmpty || _hasFacing(facing),
+              ),
           ],
+          selected: {_facing},
+          showSelectedIcon: false,
+          onSelectionChanged: (selection) =>
+              setState(() => _facing = selection.first),
         ),
-        const SizedBox(height: 4),
+        const SizedBox(height: 8),
         Text(
-          "Click 'Refresh Cameras' if your camera is not shown.",
+          switch ((_loadingCameras, _cameras.isEmpty)) {
+            (true, _) => 'Checking which cameras this device has...',
+            (false, true) => 'No cameras detected on this device.',
+            (false, false) =>
+              'Detected ${_cameras.length} camera(s): '
+                  '${_cameras.map((c) => c.lensDirection.name).toSet().join(", ")}. '
+                  'The back camera is the usual choice for a packing '
+                  'station - it faces the parcel while you read the screen.',
+          },
           style: TextStyle(fontSize: 11, color: Colors.grey.shade600),
         ),
       ],
@@ -432,36 +461,77 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Widget _buildStorageTab() {
+    final resolved = widget.resolvedVideoRoot;
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
-        _buildPathField(
-          label: 'Video Storage Path',
-          controller: _videoPathController,
-          pickDirectory: true,
+        const Text('Save recordings to:',
+            style: TextStyle(fontWeight: FontWeight.bold)),
+        const SizedBox(height: 4),
+        RadioGroup<VideoLocation>(
+          groupValue: _videoLocation,
+          onChanged: (v) => setState(() => _videoLocation = v!),
+          child: Column(
+            children: [
+              const RadioListTile<VideoLocation>(
+                contentPadding: EdgeInsets.zero,
+                value: VideoLocation.gallery,
+                title: Text('Phone storage (Movies/EcomTracker)'),
+                subtitle: Text(
+                  'Visible in the gallery and over USB, and survives '
+                  'uninstalling the app. Some phones do not allow this - '
+                  'the app falls back to private storage automatically.',
+                ),
+              ),
+              const RadioListTile<VideoLocation>(
+                contentPadding: EdgeInsets.zero,
+                value: VideoLocation.appPrivate,
+                title: Text('App-private storage'),
+                subtitle: Text(
+                  'Always writable, but hidden from the gallery and DELETED '
+                  'if the app is uninstalled. Use Search to open or share '
+                  'videos.',
+                ),
+              ),
+              // Only offered when settings.json already holds a hand-edited
+              // path, so selecting it keeps that path rather than the UI
+              // silently rewriting it.
+              if (_videoLocation == VideoLocation.custom)
+                RadioListTile<VideoLocation>(
+                  contentPadding: EdgeInsets.zero,
+                  value: VideoLocation.custom,
+                  title: const Text('Custom path (from settings.json)'),
+                  subtitle: Text(_customVideoPath),
+                ),
+            ],
+          ),
         ),
-        const SizedBox(height: 16),
-        _buildPathField(
-          label: 'Log Storage Path',
-          controller: _logPathController,
-          pickDirectory: true,
-        ),
-        const SizedBox(height: 12),
+        const SizedBox(height: 8),
         Text(
-          'Use relative or absolute paths. Restart the app after changing '
-          'storage paths.',
+          'Changing this takes effect after the app is restarted; '
+          'recordings already saved stay where they are.',
           style: TextStyle(
             fontSize: 11,
             fontStyle: FontStyle.italic,
             color: Colors.grey.shade600,
           ),
         ),
+        if (resolved != null) ...[
+          const SizedBox(height: 12),
+          const Text('Currently writing to:',
+              style: TextStyle(fontWeight: FontWeight.bold)),
+          const SizedBox(height: 4),
+          SelectableText(
+            resolved,
+            style: const TextStyle(fontSize: 12, fontFamily: 'monospace'),
+          ),
+        ],
         const Divider(height: 32),
         const Text('Database:', style: TextStyle(fontWeight: FontWeight.bold)),
         const SizedBox(height: 4),
         Text(
-          'The transaction database is stored beside the application '
-          '(database.db) and cannot be moved.',
+          'The transaction database and the app log are kept in private '
+          'app storage and cannot be moved.',
           style: TextStyle(fontSize: 11, color: Colors.grey.shade600),
         ),
         const SizedBox(height: 12),
@@ -478,6 +548,47 @@ class _SettingsScreenState extends State<SettingsScreen> {
           icon: const Icon(Icons.delete_forever),
           style: OutlinedButton.styleFrom(foregroundColor: Colors.red),
           label: const Text('Clear Database...'),
+        ),
+      ],
+    );
+  }
+
+  /// Phone-specific behavior that has no desktop equivalent: the display
+  /// timeout and what happens when a call takes the app away mid-recording.
+  Widget _buildDeviceTab() {
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Keep the screen awake'),
+          subtitle: const Text(
+            'Stops the phone\'s display timeout while this app is open. '
+            'Without it the screen sleeps, Android takes the camera away, '
+            'and the recording stops.',
+          ),
+          value: _keepScreenAwake,
+          onChanged: (v) => setState(() => _keepScreenAwake = v),
+        ),
+        const Divider(height: 24),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Offer to resume after an interruption'),
+          subtitle: const Text(
+            'When a call or the app switcher interrupts a recording, the '
+            'video is saved and a Resume button appears to start a new '
+            'recording for the same barcode.',
+          ),
+          value: _resumeAfterInterruption,
+          onChanged: (v) => setState(() => _resumeAfterInterruption = v),
+        ),
+        const SizedBox(height: 16),
+        Text(
+          'Android does not let an app hold the camera once another app '
+          'takes over the screen, so an incoming call always ends the '
+          'current recording. The app finishes writing the file and closes '
+          'its record first, so nothing is lost or left unplayable.',
+          style: TextStyle(fontSize: 11, color: Colors.grey.shade600),
         ),
       ],
     );
@@ -549,51 +660,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
-  Widget _buildPathField({
-    required String label,
-    required TextEditingController controller,
-    required bool pickDirectory,
-  }) {
-    return Row(
-      children: [
-        Expanded(
-          child: TextField(
-            controller: controller,
-            decoration: InputDecoration(
-              labelText: label,
-              border: const OutlineInputBorder(),
-              isDense: true,
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _buildWatermarkTab() {
-    return ListView(
-      padding: const EdgeInsets.all(16),
-      children: [
-        SwitchListTile(
-          title: const Text('Burn watermark into videos'),
-          subtitle: const Text(
-            'Timestamp, label, and barcode overlaid on the saved file '
-            '(runs in the background after each recording saves)',
-          ),
-          value: _watermarkEnabled,
-          onChanged: (v) => setState(() => _watermarkEnabled = v),
-        ),
-        const SizedBox(height: 8),
-        Text(
-          'There is no separate compression step on mobile: recordings are '
-          'already encoded at the configured recording bitrate. FFmpeg is '
-          'built into the app, so no external install is needed.',
-          style: TextStyle(fontSize: 11, color: Colors.grey.shade600),
-        ),
-      ],
-    );
-  }
-
   // --- Buttons ---
 
   /// Reset to Defaults: confirm, reset the in-memory settings, close the
@@ -647,35 +713,33 @@ class _SettingsScreenState extends State<SettingsScreen> {
       'resolution_width': width,
       'resolution_height': height,
       'fps': _fps,
-      'codec': _selectedCodec,
       'recording_bitrate_kbps': _bitrateKbps,
       'watermark_enabled': _watermarkEnabled,
     });
-    // The 'compression' settings category is deliberately untouched: no
-    // compression runs on mobile, but the keys survive round-trips for
-    // settings.json compatibility with the desktop app.
-    sm.updateCategory('camera', {
-      'index': _cameraIndex,
+    sm.updateCategory('compression', {
+      'enabled': _compressionEnabled,
+      'crf': _compressionQuality.crf,
     });
-    // database_path is deliberately not written: the database is fixed
-    // beside the application (the settings.json key survives for ecom-py
-    // compatibility but is not user-editable in this app).
-    sm.updateCategory('storage', {
-      'video_path': _videoPathController.text.trim(),
-      'log_path': _logPathController.text.trim(),
+    sm.updateCategory('camera', {'facing': _facing.name});
+    // database_path / log_path are deliberately not written: both are
+    // fixed in private app storage on Android.
+    sm.updateCategory('storage', {'video_path': _selectedVideoPath});
+    sm.updateCategory('app', {
+      'keep_screen_awake': _keepScreenAwake,
+      'resume_after_interruption': _resumeAfterInterruption,
     });
-    // The 'app' category is intentionally untouched (Flask host/port do not
-    // apply to the Flutter port) and survives round-trips unchanged.
 
     if (!sm.saveSettings()) {
       await _showInfoDialog('Error', 'Failed to save settings');
       return;
     }
 
-    final captureAffecting = _cameraIndex != _originalCameraIndex ||
+    // Applies immediately - no restart, no camera restart needed.
+    await DeviceScreen.setKeepScreenOn(_keepScreenAwake);
+
+    final captureAffecting = _facing != _originalFacing ||
         _resolutionPreset != _originalResolutionPreset ||
         _fps != _originalFps ||
-        _codec != _originalCodec ||
         _bitrateKbps != _originalBitrateKbps;
 
     if (captureAffecting) {
@@ -693,7 +757,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           'Error: $error\n\n'
           'The app keeps retrying in the background with the new settings; '
           'the preview should return within a few seconds. If it does not, '
-          'check the camera connection or restart the application.',
+          'restart the application.',
         );
       }
     } else {
@@ -731,7 +795,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     String? error;
     try {
       await widget.cameraService.reinitialize(
-        _cameraIndex,
+        _facing,
         resolutionPreset: resolutionPresetFor(width, height),
         fps: _fps,
         videoBitrate: _bitrateKbps > 0 ? _bitrateKbps * 1000 : null,
@@ -774,8 +838,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
             tabs: [
               Tab(text: 'Video'),
               Tab(text: 'Camera'),
-              Tab(text: 'Watermark'),
               Tab(text: 'Storage'),
+              Tab(text: 'Device'),
             ],
           ),
         ),
@@ -786,8 +850,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 children: [
                   _buildVideoTab(),
                   _buildCameraTab(),
-                  _buildWatermarkTab(),
                   _buildStorageTab(),
+                  _buildDeviceTab(),
                 ],
               ),
             ),

@@ -21,6 +21,7 @@ class Transaction {
     this.compressedFileSizeMb,
     this.compressionRatio,
     this.compressedFilename,
+    this.watermarkStatus = 'pending',
   });
 
   /// Builds a [Transaction] from a raw SQLite row map.
@@ -41,6 +42,7 @@ class Transaction {
           (row['compressed_file_size_mb'] as num?)?.toDouble(),
       compressionRatio: (row['compression_ratio'] as num?)?.toDouble(),
       compressedFilename: row['compressed_filename'] as String?,
+      watermarkStatus: (row['watermark_status'] as String?) ?? 'pending',
     );
   }
 
@@ -58,4 +60,12 @@ class Transaction {
   final double? compressedFileSizeMb;
   final double? compressionRatio;
   final String? compressedFilename;
+
+  /// Outcome of the post-save watermark pass: pending/processing/
+  /// completed/failed/skipped. Kept separate from [compressionStatus],
+  /// which tracks compression only.
+  final String watermarkStatus;
+
+  /// Whether this recording has already been compressed.
+  bool get isCompressed => compressionStatus == 'completed';
 }

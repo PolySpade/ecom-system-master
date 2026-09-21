@@ -14,6 +14,7 @@ library;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import 'camera_service.dart';
 import 'settings_manager.dart';
 
 /// Exposes typed getters over the live [SettingsManager], resolving
@@ -60,7 +61,10 @@ class Config {
     return p.normalize(p.join(_baseDir, path));
   }
 
-  int get cameraIndex => settingsManager.getCameraIndex();
+  /// Which physical camera to record with. Stored as a facing rather than
+  /// an index: Android's enumeration order is device-specific.
+  CameraFacing get cameraFacing =>
+      CameraFacing.fromName(settingsManager.getCameraFacing());
 
   String get videoStoragePath =>
       _resolvePath(settingsManager.getVideoStoragePath());
@@ -70,7 +74,6 @@ class Config {
   String get logPath => _resolvePath(settingsManager.getLogPath());
 
   /// Free-space floor (GB) checked before each recording start (STO-02).
-  /// ecom-py has no free-space guard, so this key is new to the port.
   double get minFreeSpaceGb =>
       (settingsManager.get('storage', 'min_free_space_gb', 1.0)! as num)
           .toDouble();
@@ -81,44 +84,31 @@ class Config {
 
   int get fps => settingsManager.getVideoFps();
 
-  String get codec => settingsManager.getVideoCodec();
-
-  /// Recording bitrate cap in kbit/s (0 = camera default). New key for the
-  /// port - caps the Media Foundation encoder so originals are small enough
-  /// that post-compression is optional.
+  /// Recording bitrate cap in kbit/s (0 = camera default). Caps the
+  /// phone's hardware encoder so recordings are already small enough that
+  /// no separate compression pass is needed.
   int get recordingBitrateKbps =>
       (settingsManager.get('video', 'recording_bitrate_kbps', 6000)! as num)
           .toInt();
 
   /// Whether the timestamp/label/barcode watermark is burned into saved
-  /// videos (REC-06). New key for the port; ecom-py always watermarks.
+  /// videos (REC-06).
   bool get watermarkEnabled =>
       settingsManager.get('video', 'watermark_enabled', true)! as bool;
 
-  // Compression settings (COMP-04/SET-06) - keys/defaults mirror
-  // ecom-py/settings_manager.py's 'compression' category exactly.
+  /// Whether the display is held awake while the app is in the
+  /// foreground (see DeviceScreen). Without it the system display timeout
+  /// pauses the activity and Android revokes camera access mid-recording.
+  bool get keepScreenAwake => settingsManager.getKeepScreenAwake();
 
-  bool get compressionEnabled =>
-      settingsManager.get('compression', 'enabled', true)! as bool;
+  /// Whether an interrupted recording offers a one-tap resume.
+  bool get resumeAfterInterruption =>
+      settingsManager.getResumeAfterInterruption();
 
-  /// 'h264' or 'h265'.
-  String get compressionCodec =>
-      settingsManager.get('compression', 'codec', 'h264')! as String;
+  /// Whether new recordings are compressed during the post-save pass.
+  bool get compressionEnabled => settingsManager.getCompressionEnabled();
 
-  /// Constant Rate Factor, 18-35 (lower = better quality).
-  int get compressionCrf =>
-      (settingsManager.get('compression', 'crf', 23)! as num).toInt();
-
-  /// FFmpeg preset: ultrafast/fast/medium/slow.
-  String get compressionPreset =>
-      settingsManager.get('compression', 'preset', 'medium')! as String;
-
-  /// Whether the original file is replaced by the compressed one.
-  bool get compressionDeleteOriginal =>
-      settingsManager.get('compression', 'delete_original', true)! as bool;
-
-  /// FFmpeg process priority: 'low', 'below_normal', or 'normal'.
-  String get compressionPriority =>
-      settingsManager.get('compression', 'priority', 'below_normal')!
-          as String;
+  /// x264 CRF for compression (23 = high quality, 28 = balanced,
+  /// 32 = small).
+  int get compressionCrf => settingsManager.getCompressionCrf();
 }

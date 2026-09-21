@@ -94,3 +94,12 @@ String? resolveVideoPath(
 
   return null;
 }
+
+/// On-disk size of [path] in megabytes, rounded to 2 decimal places, or 0
+/// when the file is missing. Used to write back the live size after a
+/// re-encode replaces a recording in place.
+double fileSizeMb(String path) {
+  final file = File(path);
+  if (!file.existsSync()) return 0;
+  return double.parse((file.lengthSync() / (1024 * 1024)).toStringAsFixed(2));
+}

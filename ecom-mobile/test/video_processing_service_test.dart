@@ -4,7 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 
 import 'package:ecom_mobile/core/logger.dart';
-import 'package:ecom_mobile/core/watermark_service.dart';
+import 'package:ecom_mobile/core/video_processing_service.dart';
 
 void main() {
   late Directory tempDir;
@@ -148,13 +148,43 @@ void main() {
       final args = buildFfmpegArgs(
         inputPath: 'in.mp4',
         outputPath: 'out.mp4',
+        crf: kWatermarkOnlyCrf,
         filter: 'drawtext=x',
       );
       expect(args.first, '-y');
       expect(args[args.indexOf('-i') + 1], 'in.mp4');
       expect(args[args.indexOf('-vf') + 1], 'drawtext=x');
       expect(args, containsAllInOrder(['-c:v', 'libx264']));
+      expect(args[args.indexOf('-crf') + 1], '20');
       expect(args.last, 'out.mp4');
+    });
+
+    test('carries the requested CRF', () {
+      final args = buildFfmpegArgs(
+        inputPath: 'in.mp4',
+        outputPath: 'out.mp4',
+        crf: 32,
+      );
+      expect(args[args.indexOf('-crf') + 1], '32');
+    });
+
+    test('omits -vf entirely when there is no filter - an empty -vf value '
+        'is a filtergraph syntax error', () {
+      final args = buildFfmpegArgs(
+        inputPath: 'in.mp4',
+        outputPath: 'out.mp4',
+        crf: 28,
+      );
+      expect(args, isNot(contains('-vf')));
+    });
+
+    test('writes a faststart moov so compressed files play immediately', () {
+      final args = buildFfmpegArgs(
+        inputPath: 'in.mp4',
+        outputPath: 'out.mp4',
+        crf: 28,
+      );
+      expect(args, containsAllInOrder(['-movflags', '+faststart']));
     });
   });
 
@@ -175,7 +205,7 @@ void main() {
       return File(p.join(tempDir.path, name))..writeAsStringSync('ORIGINAL');
     }
 
-    WatermarkJob jobFor(File video) => WatermarkJob(
+    PostSaveJob jobFor(File video) => PostSaveJob(
           videoPath: video.path,
           barcode: 'ABC123',
           label: 'Normal (Standard)',
@@ -185,22 +215,24 @@ void main() {
     test('skips gracefully when no font is found, keeping the video',
         () async {
       final video = createVideo('a.mp4');
-      final service = WatermarkService(
+      final service = VideoProcessingService(
+        probeDuration: _sameDuration,
         logger,
         findFont: () => null,
         runFfmpeg: (args) async => fail('must not run ffmpeg'),
       );
 
-      final outcome = await service.enqueue(jobFor(video));
+      final outcome = await service.enqueuePostSave(jobFor(video));
 
-      expect(outcome, WatermarkOutcome.skippedNoFont);
+      expect(outcome, ProcessingOutcome.skippedNoFont);
       expect(video.readAsStringSync(), 'ORIGINAL');
     });
 
     test('swaps the watermarked output in place of the original on success',
         () async {
       final video = createVideo('a.mp4');
-      final service = WatermarkService(
+      final service = VideoProcessingService(
+        probeDuration: _sameDuration,
         logger,
         findFont: () => 'arial.ttf',
         runFfmpeg: (args) async {
@@ -210,9 +242,9 @@ void main() {
         },
       );
 
-      final outcome = await service.enqueue(jobFor(video));
+      final outcome = await service.enqueuePostSave(jobFor(video));
 
-      expect(outcome, WatermarkOutcome.completed);
+      expect(outcome, ProcessingOutcome.completed);
       expect(video.readAsStringSync(), 'WATERMARKED');
       // No temp/backup residue.
       final residue = tempDir
@@ -226,28 +258,30 @@ void main() {
 
     test('keeps the original untouched when ffmpeg fails', () async {
       final video = createVideo('a.mp4');
-      final service = WatermarkService(
+      final service = VideoProcessingService(
+        probeDuration: _sameDuration,
         logger,
         findFont: () => 'arial.ttf',
         runFfmpeg: (args) async => const FfmpegRunResult(1, 'boom'),
       );
 
-      final outcome = await service.enqueue(jobFor(video));
+      final outcome = await service.enqueuePostSave(jobFor(video));
 
-      expect(outcome, WatermarkOutcome.failed);
+      expect(outcome, ProcessingOutcome.failed);
       expect(video.readAsStringSync(), 'ORIGINAL');
     });
 
     test('fails without touching anything when the video is missing',
         () async {
-      final service = WatermarkService(
+      final service = VideoProcessingService(
+        probeDuration: _sameDuration,
         logger,
         findFont: () => 'arial.ttf',
         runFfmpeg: (args) async => fail('must not run ffmpeg'),
       );
 
-      final outcome = await service.enqueue(
-        WatermarkJob(
+      final outcome = await service.enqueuePostSave(
+        PostSaveJob(
           videoPath: p.join(tempDir.path, 'missing.mp4'),
           barcode: 'X',
           label: 'Y',
@@ -255,7 +289,7 @@ void main() {
         ),
       );
 
-      expect(outcome, WatermarkOutcome.failed);
+      expect(outcome, ProcessingOutcome.failed);
     });
 
     test('serializes jobs: one ffmpeg invocation at a time, in order',
@@ -266,7 +300,8 @@ void main() {
       var concurrent = 0;
       var maxConcurrent = 0;
 
-      final service = WatermarkService(
+      final service = VideoProcessingService(
+        probeDuration: _sameDuration,
         logger,
         findFont: () => 'arial.ttf',
         runFfmpeg: (args) async {
@@ -280,15 +315,15 @@ void main() {
         },
       );
 
-      final futures = [
-        service.enqueue(jobFor(videoA)),
-        service.enqueue(jobFor(videoB)),
+      final futures = <Future<ProcessingOutcome>>[
+        service.enqueuePostSave(jobFor(videoA)),
+        service.enqueuePostSave(jobFor(videoB)),
       ];
       expect(service.pendingCount, 2);
 
       final outcomes = await Future.wait(futures);
 
-      expect(outcomes, everyElement(WatermarkOutcome.completed));
+      expect(outcomes, everyElement(ProcessingOutcome.completed));
       expect(order, ['a.mp4', 'b.mp4']);
       expect(maxConcurrent, 1);
       expect(service.pendingCount, 0);
@@ -296,3 +331,9 @@ void main() {
     });
   });
 }
+
+/// Duration probe stub: reports the same duration for every file, so the
+/// truncation guard always passes. Tests that exercise the guard itself
+/// pass their own probe. The real probe uses FFprobeKit, whose platform
+/// channel is unavailable on the host VM.
+Future<double?> _sameDuration(String path) async => 42.0;

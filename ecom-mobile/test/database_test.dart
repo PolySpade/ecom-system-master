@@ -27,7 +27,7 @@ void main() {
     }
   });
 
-  test('open() creates the transactions table with all 14 columns', () async {
+  test('open() creates the transactions table with all 15 columns', () async {
     final dbPath = '${tempDir.path}/database.db';
     final appDb = await AppDatabase.open(dbPath, logger);
 
@@ -49,6 +49,7 @@ void main() {
       'label',
       'created_at',
       'compression_status',
+      'watermark_status',
       'compressed_file_size_mb',
       'compression_ratio',
       'compressed_filename',
@@ -200,7 +201,7 @@ void main() {
   });
 
   test(
-      'getPendingCompressions returns only pending completed recordings, '
+      'getPendingWatermarks returns only pending completed recordings, '
       'oldest first', () async {
     final dbPath = '${tempDir.path}/database.db';
     final appDb = await AppDatabase.open(dbPath, logger);
@@ -217,7 +218,9 @@ void main() {
       stopMethod: 'barcode',
     );
 
-    // Completed recording, already compressed - excluded.
+    // Completed recording whose watermark pass already ran - excluded.
+    // Note it is excluded by watermark_status, NOT compression_status:
+    // the two are independent now.
     final done = await appDb.createTransaction('DONE', '/videos/c.mp4');
     await appDb.completeTransaction(
       done,
@@ -225,7 +228,7 @@ void main() {
       fileSizeMb: 1.0,
       stopMethod: 'barcode',
     );
-    await appDb.updateCompressionStatus(done, 'completed');
+    await appDb.updateWatermarkStatus(done, 'completed');
 
     // Second pending completed recording - included, after pending1.
     await Future<void>.delayed(const Duration(milliseconds: 1100));
@@ -237,7 +240,7 @@ void main() {
       stopMethod: 'manual',
     );
 
-    final result = await appDb.getPendingCompressions();
+    final result = await appDb.getPendingWatermarks();
     expect(result.map((t) => t.barcode).toList(), ['OLD', 'NEW']);
 
     await appDb.close();

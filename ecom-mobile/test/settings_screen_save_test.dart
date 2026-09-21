@@ -26,20 +26,20 @@ class _FakeCameraService extends CameraService {
   _FakeCameraService(super.videoStoragePath, super.logger);
 
   int reinitCalls = 0;
-  int? lastCameraIndex;
+  CameraFacing? lastFacing;
   ResolutionPreset? lastPreset;
   int? lastFps;
   int? lastVideoBitrate;
 
   @override
   Future<void> reinitialize(
-    int cameraIndex, {
+    CameraFacing facing, {
     ResolutionPreset resolutionPreset = ResolutionPreset.high,
     int? fps,
     int? videoBitrate,
   }) async {
     reinitCalls++;
-    lastCameraIndex = cameraIndex;
+    lastFacing = facing;
     lastPreset = resolutionPreset;
     lastFps = fps;
     lastVideoBitrate = videoBitrate;
@@ -94,9 +94,9 @@ void main() {
 
     // Change FPS 30 -> 60 on the Video tab (scroll it into view first -
     // the quick-presets block above pushes it below the test viewport).
-    await tester.ensureVisible(find.text('60 FPS'));
+    await tester.ensureVisible(find.text('60'));
     await tester.pump();
-    await tester.tap(find.text('60 FPS'));
+    await tester.tap(find.text('60'));
     await tester.pump();
 
     // Save & Apply.
@@ -129,9 +129,17 @@ void main() {
       (tester) async {
     await pumpSettings(tester);
 
-    // Toggle watermark off on the Watermark tab.
-    await tester.tap(find.text('Watermark'));
-    await tester.pumpAndSettle();
+    // Toggle watermark off (now on the Video tab, below the FPS row). The
+    // tab is a lazy ListView, so the switch must be scrolled into
+    // existence before it can be tapped - drag the tab's own ListView
+    // rather than the TabBarView's (horizontal) PageView.
+    final videoTabList = find.byType(ListView).first;
+    for (var i = 0; i < 6 &&
+        find.text('Burn watermark into videos').evaluate().isEmpty; i++) {
+      await tester.drag(videoTabList, const Offset(0, -240));
+      await tester.pump();
+    }
+    expect(find.text('Burn watermark into videos'), findsOneWidget);
     await tester.tap(find.text('Burn watermark into videos'));
     await tester.pump();
 
@@ -153,11 +161,11 @@ void main() {
   });
 
   testWidgets(
-      'Low-end PC quick preset fills the form and persists via Save & Apply',
+      'Save space quick preset fills the form and persists via Save & Apply',
       (tester) async {
     await pumpSettings(tester);
 
-    await tester.tap(find.text('Low-end PC'));
+    await tester.tap(find.text('Save space'));
     await tester.pump();
 
     // The affected dropdowns must visibly reflect the preset.
@@ -194,9 +202,9 @@ void main() {
     // Change FPS on Video tab, then visit Camera tab and come back.
     // Bounded pumps instead of pumpAndSettle: the Camera tab keeps an
     // animation alive in the test environment.
-    await tester.ensureVisible(find.text('60 FPS'));
+    await tester.ensureVisible(find.text('60'));
     await tester.pump();
-    await tester.tap(find.text('60 FPS'));
+    await tester.tap(find.text('60'));
     await tester.pump();
     await tester.tap(find.text('Camera'));
     await tester.pump(const Duration(milliseconds: 400));

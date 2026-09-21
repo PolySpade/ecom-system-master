@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 
+import 'package:ecom_mobile/core/camera_service.dart';
 import 'package:ecom_mobile/core/config.dart';
 import 'package:ecom_mobile/core/settings_manager.dart';
 
@@ -28,43 +29,41 @@ void main() {
 
       expect(sm.getVideoResolution(), (1280, 720));
       expect(sm.getVideoFps(), 30);
-      expect(sm.getVideoCodec(), 'mp4v');
-      expect(sm.getCameraIndex(), 0);
-      expect(sm.getCameraAutoExposure(), isTrue);
-      expect(sm.getCameraExposure(), -4);
-      expect(sm.getCameraGain(), 0);
-      expect(sm.getCameraBrightness(), 128);
+      expect(sm.getCameraFacing(), 'back');
+      expect(sm.getKeepScreenAwake(), isTrue);
+      expect(sm.getResumeAfterInterruption(), isTrue);
       expect(
         sm.getVideoStoragePath(),
         p.normalize('/storage/emulated/0/Movies/EcomTracker'),
       );
       expect(sm.getDatabasePath(), 'database.db');
       expect(sm.getLogPath(), 'logs');
-      // Compression category present for ecom-py settings.json parity.
-      expect(sm.get('compression', 'enabled'), isTrue);
-      expect(sm.get('compression', 'codec'), 'h264');
-      expect(sm.get('compression', 'crf'), 23);
+      // Compression is opt-in and off by default.
+      expect(sm.get('compression', 'enabled'), isFalse);
+      expect(sm.get('compression', 'crf'), 28);
+      // Desktop-only keys are not part of the mobile key set.
+      expect(sm.get('compression', 'priority'), isNull);
+      expect(sm.get('app', 'flask_host'), isNull);
     });
 
     test('partial file deep-merges over defaults (untouched keys survive)',
         () {
       File(settingsPath).writeAsStringSync(jsonEncode({
         'video': {'fps': 60},
-        'camera': {'index': 2},
+        'camera': {'facing': 'front'},
       }));
       final sm = SettingsManager(settingsPath);
 
       expect(sm.getVideoFps(), 60);
-      expect(sm.getCameraIndex(), 2);
+      expect(sm.getCameraFacing(), 'front');
       // Sibling keys within the overridden categories keep their defaults.
       expect(sm.getVideoResolution(), (1280, 720));
-      expect(sm.getCameraBrightness(), 128);
       // Untouched categories keep full defaults.
       expect(
         sm.getVideoStoragePath(),
         p.normalize('/storage/emulated/0/Movies/EcomTracker'),
       );
-      expect(sm.get('compression', 'preset'), 'medium');
+      expect(sm.getKeepScreenAwake(), isTrue);
     });
 
     test('malformed JSON falls back to defaults without throwing', () {
@@ -76,7 +75,7 @@ void main() {
     test('non-object JSON falls back to defaults without throwing', () {
       File(settingsPath).writeAsStringSync('[1, 2, 3]');
       final sm = SettingsManager(settingsPath);
-      expect(sm.getCameraIndex(), 0);
+      expect(sm.getCameraFacing(), 'back');
     });
 
     test('unknown extra keys in file are preserved (not stripped)', () {
@@ -85,6 +84,48 @@ void main() {
       }));
       final sm = SettingsManager(settingsPath);
       expect(sm.get('custom_category', 'foo'), 'bar');
+    });
+
+    test('desktop-only keys are pruned from a settings.json written by '
+        'the Windows/Python app', () {
+      File(settingsPath).writeAsStringSync(jsonEncode({
+        'video': {'codec': 'XVID', 'fps': 24},
+        'camera': {'index': 2, 'exposure': -7, 'gain': 3, 'brightness': 200,
+            'auto_exposure': false},
+        'app': {'flask_host': '0.0.0.0', 'flask_port': 5000,
+            'debug_mode': true},
+        'compression': {'codec': 'h265', 'crf': 28},
+        'custom_category': {'foo': 'bar'},
+      }));
+      final sm = SettingsManager(settingsPath);
+
+      // Dead keys gone...
+      expect(sm.get('video', 'codec'), isNull);
+      expect(sm.get('camera', 'index'), isNull);
+      expect(sm.get('camera', 'exposure'), isNull);
+      expect(sm.get('camera', 'brightness'), isNull);
+      expect(sm.get('app', 'flask_host'), isNull);
+      // compression.crf is a LIVE mobile key - the desktop value survives.
+      expect(sm.get('compression', 'crf'), 28);
+      expect(sm.get('compression', 'codec'), isNull);
+      // ...live keys in the same categories untouched...
+      expect(sm.getVideoFps(), 24);
+      expect(sm.getCameraFacing(), 'back');
+      expect(sm.getKeepScreenAwake(), isTrue);
+      // ...and keys the app does not own are still preserved.
+      expect(sm.get('custom_category', 'foo'), 'bar');
+    });
+
+    test('pruning is persisted on the next save', () {
+      File(settingsPath).writeAsStringSync(jsonEncode({
+        'app': {'flask_port': 5000},
+      }));
+      final sm = SettingsManager(settingsPath);
+      expect(sm.saveSettings(), isTrue);
+
+      final raw = jsonDecode(File(settingsPath).readAsStringSync())
+          as Map<String, dynamic>;
+      expect((raw['app'] as Map).containsKey('flask_port'), isFalse);
     });
   });
 
@@ -118,13 +159,13 @@ void main() {
       final sm = SettingsManager(settingsPath);
       sm.setVideoResolution(1920, 1080);
       sm.set('video', 'fps', 60);
-      sm.set('camera', 'index', 1);
+      sm.set('camera', 'facing', 'front');
       expect(sm.saveSettings(), isTrue);
 
       final reloaded = SettingsManager(settingsPath);
       expect(reloaded.getVideoResolution(), (1920, 1080));
       expect(reloaded.getVideoFps(), 60);
-      expect(reloaded.getCameraIndex(), 1);
+      expect(reloaded.getCameraFacing(), 'front');
     });
 
     test('saved file is human-editable indented JSON with all categories',
@@ -155,10 +196,10 @@ void main() {
   group('mutation', () {
     test('updateCategory merges over existing category keys', () {
       final sm = SettingsManager(settingsPath);
-      sm.updateCategory('video', {'fps': 24, 'codec': 'avc1'});
+      sm.updateCategory('video', {'fps': 24, 'recording_bitrate_kbps': 4000});
 
       expect(sm.getVideoFps(), 24);
-      expect(sm.getVideoCodec(), 'avc1');
+      expect(sm.get('video', 'recording_bitrate_kbps'), 4000);
       // Keys not in the update survive.
       expect(sm.getVideoResolution(), (1280, 720));
     });
@@ -219,9 +260,9 @@ void main() {
       expect(config.fps, 30);
       sm.updateCategory('video', {'fps': 60});
       expect(config.fps, 60);
-      expect(config.cameraIndex, 0);
-      sm.set('camera', 'index', 3);
-      expect(config.cameraIndex, 3);
+      expect(config.cameraFacing, CameraFacing.back);
+      sm.set('camera', 'facing', 'front');
+      expect(config.cameraFacing, CameraFacing.front);
     });
   });
 }

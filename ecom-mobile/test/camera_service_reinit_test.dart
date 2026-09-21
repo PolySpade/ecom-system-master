@@ -1,7 +1,7 @@
 /// Tests for CameraService.reinitialize robustness (SET-08).
 ///
-/// The Windows Media Foundation device can stay "busy" for a few seconds
-/// after the old controller is released, so the settings-driven restart
+/// The camera device can stay "busy" for a few seconds after the old
+/// controller is released, so the settings-driven restart
 /// must (1) retry init instead of failing on the first attempt and
 /// (2) leave the health monitor running even when every attempt fails, so
 /// the camera recovers without an app restart.
@@ -15,8 +15,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:ecom_mobile/core/camera_service.dart';
 import 'package:ecom_mobile/core/logger.dart';
 
-/// CameraService whose [init] can be scripted to fail N times before
-/// succeeding, without touching the real camera plugin.
+/// CameraService whose camera-open step can be scripted to fail N times
+/// before succeeding, without touching the real camera plugin.
 class _FlakyInitCameraService extends CameraService {
   _FlakyInitCameraService(super.videoStoragePath, super.logger,
       {required this.failuresBeforeSuccess});
@@ -28,17 +28,12 @@ class _FlakyInitCameraService extends CameraService {
   int initCalls = 0;
 
   @override
-  Future<void> init(
-    int cameraIndex, {
-    ResolutionPreset resolutionPreset = ResolutionPreset.high,
-    int? fps,
-    int? videoBitrate,
-  }) async {
+  Future<void> openCamera() async {
     initCalls++;
     if (initCalls <= failuresBeforeSuccess) {
       throw CameraException(
         'camera_error',
-        'Hardware MFT failed to start streaming due to lack of hardware '
+        'Camera failed to start streaming due to lack of hardware '
             'resources.',
       );
     }
@@ -65,7 +60,7 @@ void main() {
         failuresBeforeSuccess: 2);
     service.startHealthMonitor();
 
-    await service.reinitialize(0);
+    await service.reinitialize(CameraFacing.back);
 
     expect(service.initCalls, 3,
         reason: 'first two MFT-busy failures must be retried');
@@ -81,7 +76,7 @@ void main() {
         failuresBeforeSuccess: 1 << 30);
     service.startHealthMonitor();
 
-    await expectLater(service.reinitialize(0), throwsA(isA<CameraException>()));
+    await expectLater(service.reinitialize(CameraFacing.back), throwsA(isA<CameraException>()));
 
     expect(service.healthMonitorRunning, isTrue,
         reason: 'a failed settings reinit must not kill auto-recovery');
@@ -94,7 +89,7 @@ void main() {
         failuresBeforeSuccess: 0);
     service.startHealthMonitor();
 
-    await service.reinitialize(0);
+    await service.reinitialize(CameraFacing.back);
 
     expect(service.initCalls, 1);
     expect(service.healthMonitorRunning, isTrue);
@@ -106,7 +101,7 @@ void main() {
     final service = _FlakyInitCameraService(tempDir.path, logger,
         failuresBeforeSuccess: 0);
 
-    await service.reinitialize(0);
+    await service.reinitialize(CameraFacing.back);
 
     expect(service.healthMonitorRunning, isFalse);
   });

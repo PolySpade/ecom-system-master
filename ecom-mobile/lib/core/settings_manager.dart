@@ -1,11 +1,16 @@
 /// Settings Manager - application configuration with JSON persistence.
 ///
-/// Behavioral port of ecom-py/settings_manager.py: a class-level
-/// DEFAULT_SETTINGS map organized by category (video/camera/storage/app/
-/// compression), recursively deep-merged with any on-disk `settings.json`
-/// on load, saved back as human-editable indented JSON, with typed
-/// convenience getters/setters mirroring the reference naming
-/// (getVideoFps, getCameraIndex, ...). SET-07/SET-08.
+/// Derived from ecom-py/settings_manager.py, but the key set is the MOBILE
+/// one: categories are video/camera/storage/app, deep-merged with any
+/// on-disk `settings.json` on load and saved back as human-editable
+/// indented JSON. SET-07/SET-08.
+///
+/// Desktop-only keys carried over from the Windows/Python app (the Flask
+/// web server, the FFmpeg compression pass, OpenCV exposure/gain/brightness
+/// knobs, the fourcc video codec, and the camera *index*) do nothing on
+/// Android - nothing reads them - so they are pruned from settings.json on
+/// load; see [legacyDesktopKeys]. Unknown keys the app does not own are
+/// still preserved untouched.
 library;
 
 import 'dart:convert';
@@ -25,29 +30,25 @@ class SettingsManager {
     _settings = loadSettings();
   }
 
-  /// Full defaults, mirroring ecom-py SettingsManager.DEFAULT_SETTINGS
-  /// key-for-key so a settings.json written by either app parses in both.
+  /// Full defaults for the Android app. Every key here is read by
+  /// something: there are no parity-only placeholders.
   static const Map<String, Map<String, Object?>> defaultSettings = {
     'video': {
       'resolution_width': 1280,
       'resolution_height': 720,
       'fps': 30,
-      'codec': 'mp4v',
-      // Recording bitrate cap (kbit/s) applied to the camera's Media
-      // Foundation encoder. Without it the webcam writes ~15-19 Mbit/s.
-      // New key for the port (ecom-py records via OpenCV, no bitrate knob).
+      // Recording bitrate cap (kbit/s) handed to the camera's hardware
+      // encoder. Without it the phone writes a much larger file than a
+      // packing-station clip needs.
       'recording_bitrate_kbps': 6000,
-      // Burn the timestamp/label/barcode watermark into saved videos. New
-      // key for the port (ecom-py always watermarks); off skips the
-      // drawtext part of the post-save pass.
+      // Burn the timestamp/label/barcode watermark into saved videos; off
+      // skips the drawtext pass entirely (no re-encode runs at all).
       'watermark_enabled': true,
     },
     'camera': {
-      'index': 0,
-      'auto_exposure': true,
-      'exposure': -4,
-      'gain': 0,
-      'brightness': 128,
+      // 'back' or 'front'. Stored as a facing rather than an index because
+      // Android's camera enumeration order is device-specific.
+      'facing': 'back',
     },
     'storage': {
       // Public Movies collection: gallery-visible, USB-copyable, survives
@@ -57,22 +58,42 @@ class SettingsManager {
       'database_path': 'database.db',
       'log_path': 'logs',
       // Free-space floor (GB) checked before each recording start (STO-02).
-      // ecom-py has no free-space guard, so this key is new to the port.
       'min_free_space_gb': 1.0,
     },
-    'app': {
-      'flask_host': '127.0.0.1',
-      'flask_port': 5000,
-      'debug_mode': false,
-    },
     'compression': {
-      'enabled': true,
-      'codec': 'h264', // 'h264' or 'h265'
-      'crf': 23, // 18-35 (lower = better quality)
-      'preset': 'medium', // ultrafast/fast/medium/slow
-      'delete_original': true, // delete original after successful compression
-      'priority': 'below_normal', // 'low', 'below_normal', or 'normal'
+      // Opt-in: re-encode recordings smaller. Off by default - the app
+      // records at the configured bitrate and only ever watermarks.
+      'enabled': false,
+      // x264 Constant Rate Factor behind the three quality presets:
+      // 23 = High quality, 28 = Balanced, 32 = Small. Higher = smaller.
+      'crf': 28,
     },
+    'app': {
+      // Hold the display awake while the app is in the foreground. Without
+      // it the system display timeout pauses the activity, Android revokes
+      // camera access, and an in-progress recording dies.
+      'keep_screen_awake': true,
+      // After an interruption (incoming call, screen off) offer a one-tap
+      // "resume" that starts a fresh recording for the same barcode.
+      'resume_after_interruption': true,
+    },
+  };
+
+  /// Keys written by the desktop/Python app that have no effect on Android.
+  /// Removed from settings.json on load so the file reflects what the app
+  /// actually honors. A whole category is dropped when its value is null.
+  static const Map<String, List<String>?> legacyDesktopKeys = {
+    // The desktop compressor's process-priority, container and
+    // delete-original knobs have no mobile equivalent: FFmpeg runs
+    // in-process and the compressed file always replaces the original.
+    // 'enabled' and 'crf' ARE used and must not be pruned.
+    'compression': ['codec', 'preset', 'delete_original', 'priority'],
+    // OpenCV/Media-Foundation capture knobs and the fourcc codec: the
+    // camera plugin exposes none of them.
+    'video': ['codec'],
+    'camera': ['index', 'auto_exposure', 'exposure', 'gain', 'brightness'],
+    // Flask web server: there is no web UI in the mobile app.
+    'app': ['flask_host', 'flask_port', 'debug_mode'],
   };
 
   /// Full path of the settings.json file this manager reads/writes.
@@ -93,6 +114,13 @@ class SettingsManager {
         if (decoded is Map<String, dynamic>) {
           final settings = _copyDefaults();
           deepMerge(settings, decoded);
+          final pruned = pruneLegacyDesktopKeys(settings);
+          if (pruned > 0) {
+            _logger?.info(
+              'Dropped $pruned desktop-only setting(s) that do not apply '
+              'on Android',
+            );
+          }
           _logger?.info('Settings loaded from $settingsFilePath');
           return settings;
         }
@@ -177,6 +205,29 @@ class SettingsManager {
     }
   }
 
+  /// Strips every key in [legacyDesktopKeys] from [settings] in place and
+  /// returns how many were removed. Keys the app does not own (anything
+  /// outside that list) are deliberately left alone.
+  static int pruneLegacyDesktopKeys(Map<String, dynamic> settings) {
+    var removed = 0;
+    for (final entry in legacyDesktopKeys.entries) {
+      final keys = entry.value;
+      if (keys == null) {
+        if (settings.remove(entry.key) != null) removed++;
+        continue;
+      }
+      final category = settings[entry.key];
+      if (category is! Map) continue;
+      for (final key in keys) {
+        if (category.containsKey(key)) {
+          category.remove(key);
+          removed++;
+        }
+      }
+    }
+    return removed;
+  }
+
   static Map<String, dynamic> _copyDefaults() => _deepCopy(defaultSettings);
 
   static Map<String, dynamic> _deepCopy(Map source) {
@@ -208,25 +259,25 @@ class SettingsManager {
   /// Gets video FPS.
   int getVideoFps() => (get('video', 'fps', 30) as num).toInt();
 
-  /// Gets video codec.
-  String getVideoCodec() => get('video', 'codec', 'mp4v') as String;
+  /// Gets the camera facing ('back' or 'front') as the stored string.
+  String getCameraFacing() => get('camera', 'facing', 'back') as String? ?? 'back';
 
-  /// Gets camera index.
-  int getCameraIndex() => (get('camera', 'index', 0) as num).toInt();
+  /// Whether the display is held awake while the app is in the foreground.
+  bool getKeepScreenAwake() =>
+      get('app', 'keep_screen_awake', true) as bool? ?? true;
 
-  /// Gets camera auto exposure setting.
-  bool getCameraAutoExposure() =>
-      get('camera', 'auto_exposure', true) as bool;
+  /// Whether to offer a one-tap resume after an interrupted recording.
+  bool getResumeAfterInterruption() =>
+      get('app', 'resume_after_interruption', true) as bool? ?? true;
 
-  /// Gets camera manual exposure value (-13 to -1).
-  int getCameraExposure() => (get('camera', 'exposure', -4) as num).toInt();
+  /// Whether each new recording is compressed as part of the post-save
+  /// pass.
+  bool getCompressionEnabled() =>
+      get('compression', 'enabled', false) as bool? ?? false;
 
-  /// Gets camera gain value (0 to 255).
-  int getCameraGain() => (get('camera', 'gain', 0) as num).toInt();
-
-  /// Gets camera brightness value (0 to 255).
-  int getCameraBrightness() =>
-      (get('camera', 'brightness', 128) as num).toInt();
+  /// x264 CRF behind the quality presets (23/28/32).
+  int getCompressionCrf() =>
+      (get('compression', 'crf', 28) as num?)?.toInt() ?? 28;
 
   /// Gets video storage path (normalized for OS, possibly relative).
   String getVideoStoragePath() {
