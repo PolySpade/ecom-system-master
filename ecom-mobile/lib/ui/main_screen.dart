@@ -157,6 +157,11 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
   /// instead, which is the path that has always worked.
   bool _manualEntry = false;
 
+  /// Whether the soft keyboard was up at the last metrics change, so
+  /// [didChangeMetrics] can tell "the keyboard just closed" from "there was
+  /// never a keyboard".
+  bool _keyboardWasUp = false;
+
   // --- Interruption state (incoming call / screen off / app switcher) ---
 
   /// True between backgrounding and the next resume; guards the handlers
@@ -318,6 +323,32 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
   // ---------------------------------------------------------------------
   // App lifecycle (incoming call / screen off / app switcher)
   // ---------------------------------------------------------------------
+
+  /// Re-arms the barcode field for the scanner as soon as the soft
+  /// keyboard goes away.
+  ///
+  /// Tapping the field switches it to hand-typed entry, which suppresses
+  /// the [GlobalBarcodeListener] so the operator's keystrokes are not read
+  /// twice. Dismissing the keyboard used to leave the field stuck in that
+  /// mode: no keyboard on screen, and a wedge scan silently doing nothing.
+  /// Closing the keyboard is the operator saying they are done typing, so
+  /// the field goes back to scanner-armed - read-only, cursor showing, the
+  /// global listener live again.
+  @override
+  void didChangeMetrics() {
+    if (!mounted) return;
+    final keyboardUp = View.of(context).viewInsets.bottom > 0;
+    if (keyboardUp) {
+      _keyboardWasUp = true;
+      return;
+    }
+    // Only react to a keyboard that was actually up: _beginManualEntry runs
+    // a frame before the IME opens, and without this guard that frame would
+    // immediately undo it.
+    if (!_keyboardWasUp) return;
+    _keyboardWasUp = false;
+    if (_manualEntry) _armBarcodeFieldForScanner();
+  }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
@@ -1192,18 +1223,20 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
   /// icons stay legible against a bright feed - there is no opaque AppBar
   /// in the whole-screen-preview design to anchor them to.
   Widget _buildTopBar() {
-    // In landscape the control panel owns the right edge from the very top,
-    // so the Search/Settings buttons have to stop short of it or they end up
-    // underneath the panel and unreachable.
+    // The scrim runs the full width, but its CONTENT stops short of the
+    // landscape control panel. Ending the scrim itself at the panel drew a
+    // hard vertical seam down the top of the feed - it read as the screen
+    // being split in half - while the buttons still have to stop short of
+    // the panel or they end up underneath it and unreachable.
     return Positioned(
       top: 0,
       left: 0,
-      right: _landscapePanelInset,
+      right: 0,
       child: Container(
         padding: EdgeInsets.fromLTRB(
           12,
           MediaQuery.paddingOf(context).top + 8,
-          12,
+          12 + _landscapePanelInset,
           32,
         ),
         decoration: const BoxDecoration(
