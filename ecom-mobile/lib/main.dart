@@ -41,15 +41,16 @@ const bool useHardwareKeyboardBarcodeListener = true;
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
-  // This is a handheld scanning station, not a general-purpose app - lock
-  // to portrait so the layout (and the camera preview's aspect-ratio math,
-  // which assumes portrait) never flips mid-scan when the phone tilts.
-  await SystemChrome.setPreferredOrientations([
-    DeviceOrientation.portraitUp,
-    DeviceOrientation.portraitDown,
-  ]);
-
+  // Settings decide the orientation, so config has to load first.
   final config = await Config.load();
+
+  // A scanning station is locked to one axis, never free-rotating: the
+  // layout and the preview's aspect-ratio math both depend on knowing
+  // which way round it is, and a mid-scan flip would be disruptive.
+  // Portrait for handheld, landscape for a stand or an external monitor.
+  await SystemChrome.setPreferredOrientations(
+    config.appOrientation.preferredOrientations,
+  );
 
   final logger = Logger('ecom_flutter', '${config.logPath}/app.log');
   logger.info('Application starting');
@@ -74,6 +75,8 @@ Future<void> main() async {
   );
 
   final cameraService = CameraService(videoRoot, logger);
+  // Must match the activity orientation or saved files come out rotated.
+  cameraService.captureOrientation = config.appOrientation.captureOrientation;
   try {
     await cameraService.init(
       config.cameraFacing,
@@ -219,7 +222,9 @@ class _EcomVideoTrackerAppState extends State<EcomVideoTrackerApp> {
         videoStoragePath: widget.videoStoragePath,
         minFreeSpaceGb: widget.minFreeSpaceGb,
         config: widget.config,
-        rootFocusNode: useHardwareKeyboardBarcodeListener ? null : _rootFocusNode,
+        rootFocusNode: useHardwareKeyboardBarcodeListener
+            ? null
+            : _rootFocusNode,
       ),
     );
 

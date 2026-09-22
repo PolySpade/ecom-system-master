@@ -16,9 +16,11 @@ import 'dart:io';
 
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:share_plus/share_plus.dart';
 
+import '../core/app_orientation.dart';
 import '../core/camera_service.dart';
 import '../core/database.dart';
 import '../core/device_screen.dart';
@@ -124,6 +126,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
   // --- Device tab state ---
   late bool _keepScreenAwake;
   late bool _resumeAfterInterruption;
+  late AppOrientation _orientation;
+  late final AppOrientation _originalOrientation;
 
   // Snapshot of capture-affecting values at open time, for deciding
   // whether Save & Apply must reinitialize the camera (SET-08).
@@ -156,6 +160,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
     _keepScreenAwake = sm.getKeepScreenAwake();
     _resumeAfterInterruption = sm.getResumeAfterInterruption();
+    _orientation = AppOrientation.fromName(sm.getAppOrientation());
+    _originalOrientation = _orientation;
 
     _originalFacing = _facing;
     _originalResolutionPreset = _resolutionPreset;
@@ -180,10 +186,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   String get _selectedVideoPath => switch (_videoLocation) {
-        VideoLocation.gallery => kPublicVideoPath,
-        VideoLocation.appPrivate => kPrivateVideoPath,
-        VideoLocation.custom => _customVideoPath,
-      };
+    VideoLocation.gallery => kPublicVideoPath,
+    VideoLocation.appPrivate => kPrivateVideoPath,
+    VideoLocation.custom => _customVideoPath,
+  };
 
   /// Android's camera list is fixed for the life of the device, so this
   /// runs once at open time - there is no "refresh" to do (that button was
@@ -221,18 +227,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _fps = fps;
       _bitrateKbps = bitrateKbps;
     });
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-      content: Text("$name preset loaded - press Save & Apply to use it"),
-      duration: const Duration(seconds: 3),
-    ));
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text("$name preset loaded - press Save & Apply to use it"),
+        duration: const Duration(seconds: 3),
+      ),
+    );
   }
 
   Widget _buildQuickPresets() {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const Text('Quick presets:',
-            style: TextStyle(fontWeight: FontWeight.bold)),
+        const Text(
+          'Quick presets:',
+          style: TextStyle(fontWeight: FontWeight.bold),
+        ),
         const SizedBox(height: 8),
         Wrap(
           spacing: 8,
@@ -333,8 +343,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
           style: TextStyle(fontSize: 11, color: Colors.grey.shade600),
         ),
         const SizedBox(height: 16),
-        const Text('FPS (Frames Per Second):',
-            style: TextStyle(fontWeight: FontWeight.bold)),
+        const Text(
+          'FPS (Frames Per Second):',
+          style: TextStyle(fontWeight: FontWeight.bold),
+        ),
         const SizedBox(height: 8),
         SegmentedButton<int>(
           segments: [
@@ -380,7 +392,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         subtitle: Text(
           _watermarkEnabled
               ? 'Free: the watermark pass already re-encodes each '
-                  'recording, so this only changes the quality it targets.'
+                    'recording, so this only changes the quality it targets.'
               : 'Adds one background encode per recording.',
         ),
         value: _compressionEnabled,
@@ -420,17 +432,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
-        const Text('Record with:',
-            style: TextStyle(fontWeight: FontWeight.bold)),
+        const Text(
+          'Record with:',
+          style: TextStyle(fontWeight: FontWeight.bold),
+        ),
         const SizedBox(height: 8),
         SegmentedButton<CameraFacing>(
           segments: [
             for (final facing in CameraFacing.values)
               ButtonSegment(
                 value: facing,
-                icon: Icon(facing == CameraFacing.front
-                    ? Icons.photo_camera_front
-                    : Icons.photo_camera_back),
+                icon: Icon(
+                  facing == CameraFacing.front
+                      ? Icons.photo_camera_front
+                      : Icons.photo_camera_back,
+                ),
                 label: Text('${facing.displayName} camera'),
                 // Only disable a facing this phone genuinely lacks; when
                 // enumeration failed entirely, leave both selectable
@@ -444,18 +460,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
               setState(() => _facing = selection.first),
         ),
         const SizedBox(height: 8),
-        Text(
-          switch ((_loadingCameras, _cameras.isEmpty)) {
-            (true, _) => 'Checking which cameras this device has...',
-            (false, true) => 'No cameras detected on this device.',
-            (false, false) =>
-              'Detected ${_cameras.length} camera(s): '
-                  '${_cameras.map((c) => c.lensDirection.name).toSet().join(", ")}. '
-                  'The back camera is the usual choice for a packing '
-                  'station - it faces the parcel while you read the screen.',
-          },
-          style: TextStyle(fontSize: 11, color: Colors.grey.shade600),
-        ),
+        Text(switch ((_loadingCameras, _cameras.isEmpty)) {
+          (true, _) => 'Checking which cameras this device has...',
+          (false, true) => 'No cameras detected on this device.',
+          (false, false) =>
+            'Detected ${_cameras.length} camera(s): '
+                '${_cameras.map((c) => c.lensDirection.name).toSet().join(", ")}. '
+                'The back camera is the usual choice for a packing '
+                'station - it faces the parcel while you read the screen.',
+        }, style: TextStyle(fontSize: 11, color: Colors.grey.shade600)),
       ],
     );
   }
@@ -465,8 +478,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
-        const Text('Save recordings to:',
-            style: TextStyle(fontWeight: FontWeight.bold)),
+        const Text(
+          'Save recordings to:',
+          style: TextStyle(fontWeight: FontWeight.bold),
+        ),
         const SizedBox(height: 4),
         RadioGroup<VideoLocation>(
           groupValue: _videoLocation,
@@ -518,8 +533,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
         if (resolved != null) ...[
           const SizedBox(height: 12),
-          const Text('Currently writing to:',
-              style: TextStyle(fontWeight: FontWeight.bold)),
+          const Text(
+            'Currently writing to:',
+            style: TextStyle(fontWeight: FontWeight.bold),
+          ),
           const SizedBox(height: 4),
           SelectableText(
             resolved,
@@ -559,6 +576,37 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
+        const Text(
+          'Screen orientation',
+          style: TextStyle(fontWeight: FontWeight.bold),
+        ),
+        const SizedBox(height: 8),
+        SegmentedButton<AppOrientation>(
+          segments: [
+            for (final o in AppOrientation.values)
+              ButtonSegment(
+                value: o,
+                icon: Icon(
+                  o == AppOrientation.landscape
+                      ? Icons.stay_current_landscape
+                      : Icons.stay_current_portrait,
+                ),
+                label: Text(o.displayName),
+              ),
+          ],
+          selected: {_orientation},
+          showSelectedIcon: false,
+          onSelectionChanged: (s) => setState(() => _orientation = s.first),
+        ),
+        const SizedBox(height: 8),
+        Text(
+          'Portrait suits a handheld station. Landscape suits a phone in a '
+          'stand, and is required to fill an external monitor - a portrait '
+          'app gets shown in a narrow strip in the middle of a landscape '
+          'screen.',
+          style: TextStyle(fontSize: 11, color: Colors.grey.shade600),
+        ),
+        const Divider(height: 24),
         SwitchListTile(
           contentPadding: EdgeInsets.zero,
           title: const Text('Keep the screen awake'),
@@ -599,7 +647,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// the mobile equivalent of the desktop "save as" backup.
   Future<void> _backupDatabase() async {
     final now = DateTime.now();
-    final stamp = '${now.year.toString().padLeft(4, '0')}'
+    final stamp =
+        '${now.year.toString().padLeft(4, '0')}'
         '${now.month.toString().padLeft(2, '0')}'
         '${now.day.toString().padLeft(2, '0')}_'
         '${now.hour.toString().padLeft(2, '0')}'
@@ -612,10 +661,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
         'database_backup_$stamp.db',
       );
       await widget.database.backupTo(backupPath);
-      await Share.shareXFiles(
-        [XFile(backupPath)],
-        subject: 'Ecom Video Tracker database backup',
-      );
+      await Share.shareXFiles([
+        XFile(backupPath),
+      ], subject: 'Ecom Video Tracker database backup');
     } catch (e) {
       await _showInfoDialog('Backup Failed', 'Could not back up database: $e');
     }
@@ -727,6 +775,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     sm.updateCategory('app', {
       'keep_screen_awake': _keepScreenAwake,
       'resume_after_interruption': _resumeAfterInterruption,
+      'orientation': _orientation.name,
     });
 
     if (!sm.saveSettings()) {
@@ -737,10 +786,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
     // Applies immediately - no restart, no camera restart needed.
     await DeviceScreen.setKeepScreenOn(_keepScreenAwake);
 
-    final captureAffecting = _facing != _originalFacing ||
+    if (_orientation != _originalOrientation) {
+      // Rotate the running app immediately, and keep the camera's capture
+      // orientation in step so saved files are not rotated.
+      await SystemChrome.setPreferredOrientations(
+        _orientation.preferredOrientations,
+      );
+      widget.cameraService.captureOrientation = _orientation.captureOrientation;
+    }
+
+    final captureAffecting =
+        _facing != _originalFacing ||
         _resolutionPreset != _originalResolutionPreset ||
         _fps != _originalFps ||
-        _bitrateKbps != _originalBitrateKbps;
+        _bitrateKbps != _originalBitrateKbps ||
+        // The camera has to be reopened for a new capture orientation.
+        _orientation != _originalOrientation;
 
     if (captureAffecting) {
       final error = await _reinitializeCameraWithProgress(width, height);
@@ -754,10 +815,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
         await _showInfoDialog(
           'Settings Saved',
           'Settings saved but the camera did not restart yet.\n\n'
-          'Error: $error\n\n'
-          'The app keeps retrying in the background with the new settings; '
-          'the preview should return within a few seconds. If it does not, '
-          'restart the application.',
+              'Error: $error\n\n'
+              'The app keeps retrying in the background with the new settings; '
+              'the preview should return within a few seconds. If it does not, '
+              'restart the application.',
         );
       }
     } else {
@@ -769,10 +830,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   /// Runs the async camera reinit behind a non-dismissible progress dialog.
   /// Returns null on success, or the error message.
-  Future<String?> _reinitializeCameraWithProgress(
-    int width,
-    int height,
-  ) async {
+  Future<String?> _reinitializeCameraWithProgress(int width, int height) async {
     // Non-dismissible progress dialog (the SET-08 progress requirement).
     showDialog<void>(
       context: context,

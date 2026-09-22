@@ -142,6 +142,11 @@ class CameraService {
   /// Health-check polling interval.
   static const Duration _healthCheckInterval = Duration(seconds: 2);
 
+  /// Orientation burned into recorded files, kept in step with the app's
+  /// locked orientation (see [AppOrientation]). Set once at startup and
+  /// whenever the setting changes; [openCamera] applies it.
+  DeviceOrientation captureOrientation = DeviceOrientation.portraitUp;
+
   /// Invoked whenever camera availability changes (reinit started/finished)
   /// so the UI can rebuild the preview/status.
   void Function()? onCameraStateChanged;
@@ -156,7 +161,7 @@ class CameraService {
   /// this to close out the orphaned DB transaction instead of leaving a row
   /// with no end_time forever.
   void Function(String? barcode, String? label, DateTime? startTime)?
-      onRecordingLost;
+  onRecordingLost;
 
   /// Whether the camera is intentionally released because the app is in the
   /// background (incoming call, screen off, app switcher).
@@ -309,7 +314,8 @@ class CameraService {
     // Makes the plugin's own rotation bookkeeping (CameraValue.
     // recordingOrientation/deviceOrientation) deterministic instead of
     // depending on a live device-orientation sensor read, since the app is
-    // portrait-only anyway (main.dart's SystemChrome.setPreferredOrientations).
+    // locked to one axis anyway (main.dart's
+    // SystemChrome.setPreferredOrientations).
     // NOTE: this does NOT fix the known bug where the preview renders the
     // feed rotated ~90° while actively recording on at least one device
     // (Samsung Galaxy Z Fold, camera_android_camerax 0.7.4+1) - confirmed
@@ -322,7 +328,7 @@ class CameraService {
     // widget code. Kept anyway since it's a correctness improvement on its
     // own merits and doesn't regress anything.
     try {
-      await controller.lockCaptureOrientation(DeviceOrientation.portraitUp);
+      await controller.lockCaptureOrientation(captureOrientation);
     } catch (e) {
       _logger.warning('Could not lock capture orientation: $e');
     }
@@ -648,9 +654,7 @@ class CameraService {
       _targetVideoPath = videoPath;
       _recordingStartTime = DateTime.now();
 
-      _logger.info(
-        'Started recording: $_currentFilename (Label: $label)',
-      );
+      _logger.info('Started recording: $_currentFilename (Label: $label)');
       return videoPath;
     } catch (e) {
       _clearRecordingState();
@@ -700,8 +704,9 @@ class CameraService {
       final duration = DateTime.now().difference(startTime).inSeconds;
       final savedFile = File(targetPath);
       final sizeBytes = savedFile.existsSync() ? savedFile.lengthSync() : 0;
-      final fileSizeMb =
-          double.parse((sizeBytes / (1024 * 1024)).toStringAsFixed(2));
+      final fileSizeMb = double.parse(
+        (sizeBytes / (1024 * 1024)).toStringAsFixed(2),
+      );
 
       _logger.info(
         'Stopped recording: $filename (${duration}s, '

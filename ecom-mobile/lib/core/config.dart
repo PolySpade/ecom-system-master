@@ -14,6 +14,7 @@ library;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import 'app_orientation.dart';
 import 'camera_service.dart';
 import 'settings_manager.dart';
 
@@ -104,6 +105,11 @@ class Config {
   /// Whether an interrupted recording offers a one-tap resume.
   bool get resumeAfterInterruption =>
       settingsManager.getResumeAfterInterruption();
+
+  /// Orientation the app locks itself to. Landscape lets the app fill an
+  /// external monitor instead of being letterboxed into a centre column.
+  AppOrientation get appOrientation =>
+      AppOrientation.fromName(settingsManager.getAppOrientation());
 
   /// Whether new recordings are compressed during the post-save pass.
   bool get compressionEnabled => settingsManager.getCompressionEnabled();

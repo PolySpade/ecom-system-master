@@ -31,6 +31,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 
+import '../core/app_orientation.dart';
 import '../core/barcode_handler.dart';
 import '../core/barcode_listener.dart';
 import '../core/camera_barcode_scanner.dart';
@@ -113,8 +114,7 @@ class MainScreen extends StatefulWidget {
   State<MainScreen> createState() => _MainScreenState();
 }
 
-class _MainScreenState extends State<MainScreen>
-    with WidgetsBindingObserver {
+class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
   final _barcodeController = TextEditingController();
   final _focusNode = FocusNode();
 
@@ -236,7 +236,9 @@ class _MainScreenState extends State<MainScreen>
     widget.cameraScanner.onBarcode = null;
     _ticker?.cancel();
     _statusBarTimer?.cancel();
-    widget.processingService.queueStatus.removeListener(_onWatermarkQueueChanged);
+    widget.processingService.queueStatus.removeListener(
+      _onWatermarkQueueChanged,
+    );
     _barcodeController.dispose();
     _focusNode.dispose();
     super.dispose();
@@ -454,15 +456,17 @@ class _MainScreenState extends State<MainScreen>
       if (widget.config.watermarkEnabled && start != null) {
         unawaited(
           widget.processingService
-              .enqueuePostSave(PostSaveJob(
-                videoPath: path,
-                barcode: t.barcode,
-                label: t.label,
-                recordingStart: start,
-                // Backlog watermarking only - compression has its own
-                // action in the library and must not silently ride along.
-                crf: kWatermarkOnlyCrf,
-              ))
+              .enqueuePostSave(
+                PostSaveJob(
+                  videoPath: path,
+                  barcode: t.barcode,
+                  label: t.label,
+                  recordingStart: start,
+                  // Backlog watermarking only - compression has its own
+                  // action in the library and must not silently ride along.
+                  crf: kWatermarkOnlyCrf,
+                ),
+              )
               .then(
                 (outcome) => _markPostProcessDone(
                   t.id,
@@ -753,14 +757,16 @@ class _MainScreenState extends State<MainScreen>
 
     unawaited(
       widget.processingService
-          .enqueuePostSave(PostSaveJob(
-            videoPath: stopResult.videoPath,
-            barcode: stopResult.barcode,
-            label: stopResult.label,
-            recordingStart: stopResult.startTime,
-            watermark: watermark,
-            crf: crf,
-          ))
+          .enqueuePostSave(
+            PostSaveJob(
+              videoPath: stopResult.videoPath,
+              barcode: stopResult.barcode,
+              label: stopResult.label,
+              recordingStart: stopResult.startTime,
+              watermark: watermark,
+              crf: crf,
+            ),
+          )
           .then(
             (outcome) => _recordPostSaveOutcome(
               transactionId,
@@ -969,10 +975,18 @@ class _MainScreenState extends State<MainScreen>
     // implementation in pubspec.yaml; see CameraService.init's
     // lockCaptureOrientation call for the still-relevant orientation-
     // determinism piece of that investigation.)
+    // The plugin always reports width/height in the sensor's native
+    // (landscape) frame, whichever way the phone is held, so the ratio has
+    // to be inverted for a portrait-locked app and left alone for a
+    // landscape-locked one. Getting this wrong stretches the feed.
     final rawAspectRatio = widget.cameraService.aspectRatio;
-    final previewAspectRatio = rawAspectRatio > 1
-        ? 1 / rawAspectRatio
-        : rawAspectRatio;
+    final landscapeRatio = rawAspectRatio > 1
+        ? rawAspectRatio
+        : 1 / rawAspectRatio;
+    final previewAspectRatio =
+        widget.config.appOrientation.invertsPreviewAspectRatio
+        ? 1 / landscapeRatio
+        : landscapeRatio;
 
     return ColoredBox(
       color: Colors.black,
@@ -1011,10 +1025,14 @@ class _MainScreenState extends State<MainScreen>
   /// icons stay legible against a bright feed - there is no opaque AppBar
   /// in the whole-screen-preview design to anchor them to.
   Widget _buildTopBar() {
+    // In landscape the control panel owns the right edge from the very top,
+    // so the Search/Settings buttons have to stop short of it or they end up
+    // underneath the panel and unreachable.
+    final landscape = widget.config.appOrientation == AppOrientation.landscape;
     return Positioned(
       top: 0,
       left: 0,
-      right: 0,
+      right: landscape && _controlsExpanded ? _kLandscapePanelWidth + 12 : 0,
       child: Container(
         padding: EdgeInsets.fromLTRB(
           12,
@@ -1115,8 +1133,11 @@ class _MainScreenState extends State<MainScreen>
           padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
           child: Row(
             children: [
-              const Icon(Icons.pause_circle_filled,
-                  color: Colors.white, size: 20),
+              const Icon(
+                Icons.pause_circle_filled,
+                color: Colors.white,
+                size: 20,
+              ),
               const SizedBox(width: 8),
               // The barcode is the part the operator needs to read, so it
               // gets the space: the explanation is short enough to fit
@@ -1211,6 +1232,51 @@ class _MainScreenState extends State<MainScreen>
     final isRecording = widget.cameraService.isRecording;
     final filename = widget.cameraService.currentFilename;
     final scheme = Theme.of(context).colorScheme;
+    final landscape = widget.config.appOrientation == AppOrientation.landscape;
+
+    final panel = Container(
+      // Landscape: a side column, because a full-width sheet across the
+      // bottom of a 16:9 screen would cover most of the feed. Portrait: the
+      // bottom sheet, unchanged.
+      margin: landscape
+          ? const EdgeInsets.fromLTRB(0, 12, 12, 12)
+          : const EdgeInsets.fromLTRB(12, 0, 12, 12),
+      width: landscape ? _kLandscapePanelWidth : null,
+      decoration: BoxDecoration(
+        color: scheme.surface.withValues(alpha: 0.95),
+        borderRadius: BorderRadius.circular(16),
+        boxShadow: const [
+          BoxShadow(
+            color: Colors.black38,
+            blurRadius: 16,
+            offset: Offset(0, 4),
+          ),
+        ],
+      ),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+        child: _buildControlPanelBody(
+          isRecording: isRecording,
+          filename: filename,
+          scheme: scheme,
+          landscape: landscape,
+        ),
+      ),
+    );
+
+    if (landscape) {
+      return Positioned(
+        right: 0,
+        top: 0,
+        bottom: 0,
+        child: SafeArea(
+          left: false,
+          // The side column can be taller than a landscape screen once the
+          // backlog row and status lines appear, so it scrolls.
+          child: SingleChildScrollView(child: panel),
+        ),
+      );
+    }
 
     return Positioned(
       left: 0,
@@ -1218,194 +1284,175 @@ class _MainScreenState extends State<MainScreen>
       // Rises above the soft keyboard instead of being covered by it - see
       // the matching comment on _buildControlsToggle.
       bottom: MediaQuery.viewInsetsOf(context).bottom,
-      child: SafeArea(
-        top: false,
-        child: Container(
-          margin: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-          decoration: BoxDecoration(
-            color: scheme.surface.withValues(alpha: 0.95),
-            borderRadius: BorderRadius.circular(16),
-            boxShadow: const [
-              BoxShadow(
-                color: Colors.black38,
-                blurRadius: 16,
-                offset: Offset(0, 4),
+      child: SafeArea(top: false, child: panel),
+    );
+  }
+
+  /// Width of the landscape side panel. Wide enough for the Video Label
+  /// dropdown's longest option without crowding the feed.
+  static const double _kLandscapePanelWidth = 320;
+
+  Widget _buildControlPanelBody({
+    required bool isRecording,
+    required String? filename,
+    required ColorScheme scheme,
+    required bool landscape,
+  }) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // Collapse handle - tapping it hides the panel, same as
+        // the toggle FAB.
+        Center(
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () => setState(() => _controlsExpanded = false),
+            child: Container(
+              width: 36,
+              height: 4,
+              margin: const EdgeInsets.symmetric(vertical: 8),
+              decoration: BoxDecoration(
+                color: scheme.outlineVariant,
+                borderRadius: BorderRadius.circular(2),
               ),
-            ],
-          ),
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                // Collapse handle - tapping it hides the panel, same as
-                // the toggle FAB.
-                Center(
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onTap: () => setState(() => _controlsExpanded = false),
-                    child: Container(
-                      width: 36,
-                      height: 4,
-                      margin: const EdgeInsets.symmetric(vertical: 8),
-                      decoration: BoxDecoration(
-                        color: scheme.outlineVariant,
-                        borderRadius: BorderRadius.circular(2),
-                      ),
-                    ),
-                  ),
-                ),
-                Row(
-                  children: [
-                    Icon(
-                      isRecording
-                          ? Icons.fiber_manual_record
-                          : Icons.check_circle,
-                      size: 14,
-                      color: isRecording ? _kDangerColor : _kSuccessColor,
-                    ),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        isRecording
-                            ? '${filename ?? 'Recording'} · ${_formatDuration()}'
-                            : 'Idle',
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontWeight: FontWeight.w600,
-                          color: isRecording ? _kDangerColor : null,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Text(
-                      '${_storageUsedMb.toStringAsFixed(0)} MB',
-                      style: Theme.of(context).textTheme.bodySmall,
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 6),
-                ProcessingStatusIndicator(service: widget.processingService),
-                // Backlog tracker: older recordings whose post-save
-                // watermark pass never ran (app killed mid-pass, watermark
-                // disabled, ...).
-                if (_pendingWatermarkCount > 0) ...[
-                  const SizedBox(height: 4),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          '$_pendingWatermarkCount recording(s) not watermarked',
-                          style: Theme.of(
-                            context,
-                          ).textTheme.bodySmall?.copyWith(
-                            color: Colors.orange.shade800,
-                          ),
-                        ),
-                      ),
-                      TextButton(
-                        onPressed: _watermarkPendingRecordings,
-                        child: const Text('Watermark All'),
-                      ),
-                    ],
-                  ),
-                ],
-                const SizedBox(height: 10),
-                DropdownButtonFormField<String>(
-                  initialValue: _selectedLabel,
-                  isDense: true,
-                  decoration: const InputDecoration(
-                    labelText: 'Video Label',
-                    border: OutlineInputBorder(),
-                    contentPadding: EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 8,
-                    ),
-                  ),
-                  items: _kLabelOptions
-                      .map(
-                        (label) =>
-                            DropdownMenuItem(value: label, child: Text(label)),
-                      )
-                      .toList(),
-                  onChanged: (value) {
-                    if (value != null) setState(() => _selectedLabel = value);
-                  },
-                ),
-                const SizedBox(height: 8),
-                Row(
-                  children: [
-                    Expanded(
-                      child: TextField(
-                        controller: _barcodeController,
-                        focusNode: _focusNode,
-                        decoration: const InputDecoration(
-                          border: OutlineInputBorder(),
-                          isDense: true,
-                          hintText: 'Scan or enter barcode',
-                        ),
-                        onSubmitted: (_) => _submitBarcode(),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    IconButton.filled(
-                      onPressed: _submitBarcode,
-                      tooltip: 'Submit Barcode',
-                      icon: const Icon(Icons.check),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 8),
-                Row(
-                  children: [
-                    // Camera scan (button-armed): shows a countdown while
-                    // the scan window is open. F2 is the keyboard
-                    // equivalent.
-                    Expanded(
-                      child: ValueListenableBuilder<CameraScanState>(
-                        valueListenable: widget.cameraScanner.state,
-                        builder: (context, scan, _) {
-                          return FilledButton.tonalIcon(
-                            icon: Icon(
-                              scan.armed
-                                  ? Icons.stop_circle
-                                  : Icons.photo_camera,
-                            ),
-                            onPressed: scan.armed
-                                ? _disarmCameraScan
-                                : _armCameraScan,
-                            style: scan.armed
-                                ? FilledButton.styleFrom(
-                                    backgroundColor: _kDangerColor.withValues(
-                                      alpha: 0.1,
-                                    ),
-                                    foregroundColor: _kDangerColor,
-                                  )
-                                : null,
-                            label: Text(scan.armed ? 'Scanning...' : 'Scan'),
-                          );
-                        },
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: FilledButton(
-                        style: FilledButton.styleFrom(
-                          backgroundColor: _kDangerColor,
-                          foregroundColor: Colors.white,
-                        ),
-                        onPressed: isRecording ? _manualStop : null,
-                        child: const Text('Stop'),
-                      ),
-                    ),
-                  ],
-                ),
-              ],
             ),
           ),
         ),
-      ),
+        Row(
+          children: [
+            Icon(
+              isRecording ? Icons.fiber_manual_record : Icons.check_circle,
+              size: 14,
+              color: isRecording ? _kDangerColor : _kSuccessColor,
+            ),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                isRecording
+                    ? '${filename ?? 'Recording'} · ${_formatDuration()}'
+                    : 'Idle',
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontWeight: FontWeight.w600,
+                  color: isRecording ? _kDangerColor : null,
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Text(
+              '${_storageUsedMb.toStringAsFixed(0)} MB',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ],
+        ),
+        const SizedBox(height: 6),
+        ProcessingStatusIndicator(service: widget.processingService),
+        // Backlog tracker: older recordings whose post-save
+        // watermark pass never ran (app killed mid-pass, watermark
+        // disabled, ...).
+        if (_pendingWatermarkCount > 0) ...[
+          const SizedBox(height: 4),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '$_pendingWatermarkCount recording(s) not watermarked',
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: Colors.orange.shade800,
+                  ),
+                ),
+              ),
+              TextButton(
+                onPressed: _watermarkPendingRecordings,
+                child: const Text('Watermark All'),
+              ),
+            ],
+          ),
+        ],
+        const SizedBox(height: 10),
+        DropdownButtonFormField<String>(
+          initialValue: _selectedLabel,
+          isDense: true,
+          decoration: const InputDecoration(
+            labelText: 'Video Label',
+            border: OutlineInputBorder(),
+            contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          ),
+          items: _kLabelOptions
+              .map(
+                (label) => DropdownMenuItem(value: label, child: Text(label)),
+              )
+              .toList(),
+          onChanged: (value) {
+            if (value != null) setState(() => _selectedLabel = value);
+          },
+        ),
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            Expanded(
+              child: TextField(
+                controller: _barcodeController,
+                focusNode: _focusNode,
+                decoration: const InputDecoration(
+                  border: OutlineInputBorder(),
+                  isDense: true,
+                  hintText: 'Scan or enter barcode',
+                ),
+                onSubmitted: (_) => _submitBarcode(),
+              ),
+            ),
+            const SizedBox(width: 8),
+            IconButton.filled(
+              onPressed: _submitBarcode,
+              tooltip: 'Submit Barcode',
+              icon: const Icon(Icons.check),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            // Camera scan (button-armed): shows a countdown while
+            // the scan window is open. F2 is the keyboard
+            // equivalent.
+            Expanded(
+              child: ValueListenableBuilder<CameraScanState>(
+                valueListenable: widget.cameraScanner.state,
+                builder: (context, scan, _) {
+                  return FilledButton.tonalIcon(
+                    icon: Icon(
+                      scan.armed ? Icons.stop_circle : Icons.photo_camera,
+                    ),
+                    onPressed: scan.armed ? _disarmCameraScan : _armCameraScan,
+                    style: scan.armed
+                        ? FilledButton.styleFrom(
+                            backgroundColor: _kDangerColor.withValues(
+                              alpha: 0.1,
+                            ),
+                            foregroundColor: _kDangerColor,
+                          )
+                        : null,
+                    label: Text(scan.armed ? 'Scanning...' : 'Scan'),
+                  );
+                },
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: FilledButton(
+                style: FilledButton.styleFrom(
+                  backgroundColor: _kDangerColor,
+                  foregroundColor: Colors.white,
+                ),
+                onPressed: isRecording ? _manualStop : null,
+                child: const Text('Stop'),
+              ),
+            ),
+          ],
+        ),
+      ],
     );
   }
 

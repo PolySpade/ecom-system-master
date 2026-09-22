@@ -76,6 +76,9 @@ class SettingsManager {
       // After an interruption (incoming call, screen off) offer a one-tap
       // "resume" that starts a fresh recording for the same barcode.
       'resume_after_interruption': true,
+      // 'portrait' (handheld scanning station) or 'landscape' (phone in a
+      // stand, or driving an external monitor, which is landscape).
+      'orientation': 'portrait',
     },
   };
 
@@ -269,6 +272,10 @@ class SettingsManager {
   /// Whether to offer a one-tap resume after an interrupted recording.
   bool getResumeAfterInterruption() =>
       get('app', 'resume_after_interruption', true) as bool? ?? true;
+
+  /// Screen orientation the app locks itself to ('portrait'/'landscape').
+  String getAppOrientation() =>
+      get('app', 'orientation', 'portrait') as String? ?? 'portrait';
 
   /// Whether each new recording is compressed as part of the post-save
   /// pass.
