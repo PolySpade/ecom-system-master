@@ -146,6 +146,17 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
 
   bool _savingDialogVisible = false;
 
+  /// True once the operator taps the barcode field to type by hand.
+  ///
+  /// Default (false) is "armed for the scanner": the field is read-only
+  /// with a visible cursor, so it shows that a scan will land without
+  /// opening an IME connection. Hiding the soft keyboard while keeping a
+  /// live connection was tried first and does not work - the cursor shows
+  /// but keystrokes never reach the field (verified on device), so the
+  /// scan is collected by the focus-independent GlobalBarcodeListener
+  /// instead, which is the path that has always worked.
+  bool _manualEntry = false;
+
   // --- Interruption state (incoming call / screen off / app switcher) ---
 
   /// True between backgrounding and the next resume; guards the handlers
@@ -177,6 +188,16 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
     // Route scanner-sourced barcodes into the SAME processBarcode path
     // manual entry uses (BAR-02) - no duplicated orchestration.
     widget.barcodeListener.onBarcodeScanned = _handleScannedBarcode;
+    // Exactly one input path at a time: with the cursor parked in the
+    // barcode field the field collects the scan, so the global handler must
+    // not also buffer it.
+    // Suppress the global handler only while the operator is typing by
+    // hand - then the field owns input. While armed the field is read-only
+    // and collects nothing, so the global handler must stay active.
+    widget.barcodeListener.suppressWhen = () => _manualEntry;
+    // Rebuild when focus changes so the hint text reflects whether the
+    // field is armed for the scanner.
+    _focusNode.addListener(_onBarcodeFocusChanged);
 
     // Camera scan feeds that identical path; timeout only pings the status
     // bar. F2 arms without touching the wedge listener (F2 emits no
@@ -206,7 +227,45 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
 
     // Android lifecycle: stop/save before the OS takes the camera away.
     WidgetsBinding.instance.addObserver(this);
+    // Park the cursor in the barcode field straight away so a wedge
+    // scanner works without the operator touching the screen first.
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => _armBarcodeFieldForScanner(),
+    );
     unawaited(DeviceScreen.setKeepScreenOn(widget.config.keepScreenAwake));
+  }
+
+  void _onBarcodeFocusChanged() {
+    if (mounted) setState(() {});
+  }
+
+  /// Parks the cursor in the barcode field so a keyboard-wedge scanner's
+  /// keystrokes land there, WITHOUT bringing up the soft keyboard.
+  ///
+  /// The autofocus this replaces was removed in B6 precisely because it
+  /// popped the keyboard over the feed. Requesting focus and then hiding
+  /// the keyboard keeps the cursor (so the wedge works and the operator can
+  /// see where input goes) while leaving the screen clear. Tapping the
+  /// field still raises the keyboard normally for manual entry, because
+  /// that request comes from the tap rather than from here.
+  void _armBarcodeFieldForScanner() {
+    if (!mounted) return;
+    setState(() => _manualEntry = false);
+    // A read-only field opens no IME, so this shows a cursor without the
+    // keyboard covering the feed.
+    _focusNode.requestFocus();
+  }
+
+  /// Switches the field to hand-typed entry after a tap, opening the
+  /// keyboard and handing it ownership of keystrokes.
+  void _beginManualEntry() {
+    if (_manualEntry) return;
+    setState(() => _manualEntry = true);
+    // Focus has to be re-requested now the field is editable, or no IME
+    // connection opens and the keyboard never appears.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _focusNode.requestFocus();
+    });
   }
 
   /// F2 arms the camera scan (button-armed mode). Registered as a
@@ -244,6 +303,8 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
     widget.cameraService.onRecordingLost = null;
     HardwareKeyboard.instance.removeHandler(_handleScanHotkey);
     widget.cameraScanner.onBarcode = null;
+    widget.barcodeListener.suppressWhen = null;
+    _focusNode.removeListener(_onBarcodeFocusChanged);
     _ticker?.cancel();
     _statusBarTimer?.cancel();
     widget.processingService.queueStatus.removeListener(
@@ -333,6 +394,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
       _interruptedBarcode = null;
       _interruptedLabel = null;
     }
+    _armBarcodeFieldForScanner();
     if (mounted) setState(() {});
   }
 
@@ -648,6 +710,10 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
     final raw = _barcodeController.text;
     _barcodeController.clear();
 
+    // Keep the field armed for the next parcel: a wedge scanner sends
+    // characters + Enter with no chance to re-tap in between.
+    _armBarcodeFieldForScanner();
+
     if (raw.trim().isEmpty) {
       _showErrorDialog('Input Required', 'Please enter a barcode');
       return;
@@ -947,7 +1013,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
       // occupies this same top-right corner - stacking on top of it would
       // otherwise visually collide with this chip during recording.
       top: MediaQuery.paddingOf(context).top + 64,
-      right: 8,
+      right: 8 + _landscapePanelInset,
       child: ConstrainedBox(
         // Capped so a long filename/label can't stretch this into a wide
         // block across the top of the feed - it ellipsizes instead.
@@ -1000,6 +1066,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
     widget.barcodeListener.onBarcodeScanned = _handleScannedBarcode;
     _reclaimRootFocus();
     unawaited(DeviceScreen.setKeepScreenOn(widget.config.keepScreenAwake));
+    _armBarcodeFieldForScanner();
     if (mounted) setState(() {});
   }
 
@@ -1089,7 +1156,20 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
           // Whichever dimension the preview is "narrower" on relative to
           // the screen is stretched to fill it; the other overflows and is
           // clipped below - cropping the feed instead of squishing it.
-          final matchWidth = screenAspectRatio > previewAspectRatio;
+          // Landscape fits the WHOLE frame (contain): nothing is cropped,
+          // so the operator sees everything the camera sees. A screen and a
+          // sensor are different shapes, so filling every pixel and showing
+          // every pixel are mutually exclusive - showing the whole parcel
+          // wins for a packing station. Beside a 280dp panel the fit is
+          // near-total anyway.
+          //
+          // Portrait keeps cover-fill, the deliberate full-screen
+          // edge-to-edge look from the B6 redesign.
+          final contain =
+              widget.config.appOrientation == AppOrientation.landscape;
+          final matchWidth = contain
+              ? screenAspectRatio < previewAspectRatio
+              : screenAspectRatio > previewAspectRatio;
           final childWidth = matchWidth
               ? size.width
               : size.height * previewAspectRatio;
@@ -1098,13 +1178,15 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
               : size.height;
 
           return ClipRect(
-            child: OverflowBox(
-              maxWidth: childWidth,
-              maxHeight: childHeight,
-              child: SizedBox(
-                width: childWidth,
-                height: childHeight,
-                child: widget.cameraService.buildPreview(),
+            child: Center(
+              child: OverflowBox(
+                maxWidth: childWidth,
+                maxHeight: childHeight,
+                child: SizedBox(
+                  width: childWidth,
+                  height: childHeight,
+                  child: widget.cameraService.buildPreview(),
+                ),
               ),
             ),
           );
@@ -1120,11 +1202,10 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
     // In landscape the control panel owns the right edge from the very top,
     // so the Search/Settings buttons have to stop short of it or they end up
     // underneath the panel and unreachable.
-    final landscape = widget.config.appOrientation == AppOrientation.landscape;
     return Positioned(
       top: 0,
       left: 0,
-      right: landscape && _controlsExpanded ? _kLandscapePanelWidth + 12 : 0,
+      right: _landscapePanelInset,
       child: Container(
         padding: EdgeInsets.fromLTRB(
           12,
@@ -1189,7 +1270,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
     return Positioned(
       top: MediaQuery.paddingOf(context).top + (bannerVisible ? 120 : 56),
       left: 12,
-      right: 12,
+      right: 12 + _landscapePanelInset,
       child: Material(
         color: Colors.black87,
         borderRadius: BorderRadius.circular(8),
@@ -1216,7 +1297,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
 
     return Positioned(
       left: 12,
-      right: 12,
+      right: 12 + _landscapePanelInset,
       top: MediaQuery.paddingOf(context).top + 56,
       child: Material(
         color: Colors.orange.shade900,
@@ -1331,9 +1412,8 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
       // bottom of a 16:9 screen would cover most of the feed. Portrait: the
       // bottom sheet, unchanged.
       margin: landscape
-          ? const EdgeInsets.fromLTRB(0, 12, 12, 12)
+          ? const EdgeInsets.fromLTRB(0, 8, 8, 8)
           : const EdgeInsets.fromLTRB(12, 0, 12, 12),
-      width: landscape ? _kLandscapePanelWidth : null,
       decoration: BoxDecoration(
         color: scheme.surface.withValues(alpha: 0.95),
         borderRadius: BorderRadius.circular(16),
@@ -1346,13 +1426,24 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
         ],
       ),
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-        child: _buildControlPanelBody(
-          isRecording: isRecording,
-          filename: filename,
-          scheme: scheme,
-          landscape: landscape,
-        ),
+        padding: landscape
+            ? const EdgeInsets.fromLTRB(12, 0, 12, 12)
+            : const EdgeInsets.fromLTRB(16, 0, 16, 12),
+        child: landscape
+            ? SingleChildScrollView(
+                child: _buildControlPanelBody(
+                  isRecording: isRecording,
+                  filename: filename,
+                  scheme: scheme,
+                  landscape: landscape,
+                ),
+              )
+            : _buildControlPanelBody(
+                isRecording: isRecording,
+                filename: filename,
+                scheme: scheme,
+                landscape: landscape,
+              ),
       ),
     );
 
@@ -1361,11 +1452,14 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
         right: 0,
         top: 0,
         bottom: 0,
+        width: _kLandscapePanelWidth,
         child: SafeArea(
           left: false,
-          // The side column can be taller than a landscape screen once the
-          // backlog row and status lines appear, so it scrolls.
-          child: SingleChildScrollView(child: panel),
+          // Container has no height of its own here, so it stretches to the
+          // full height the Positioned gives it; the content scrolls inside
+          // because the backlog row and status lines can overflow a
+          // landscape screen.
+          child: panel,
         ),
       );
     }
@@ -1380,9 +1474,22 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
     );
   }
 
-  /// Width of the landscape side panel. Wide enough for the Video Label
-  /// dropdown's longest option without crowding the feed.
-  static const double _kLandscapePanelWidth = 320;
+  /// Width of the landscape side panel.
+  ///
+  /// 240 was measured on-device to overflow by 62 physical pixels (~21dp
+  /// at 3x) on the barcode-field + submit-button row, and to wrap the Scan
+  /// button's label onto two lines. 280 clears both with room to spare
+  /// while still leaving the feed most of a 16:9 screen.
+  static const double _kLandscapePanelWidth = 280;
+
+  /// How much of the right edge the side panel occupies, so the feed and
+  /// the overlays can stop short of it instead of running underneath.
+  /// Zero in portrait, and zero while the panel is collapsed.
+  double get _landscapePanelInset =>
+      widget.config.appOrientation == AppOrientation.landscape &&
+          _controlsExpanded
+      ? _kLandscapePanelWidth
+      : 0;
 
   Widget _buildControlPanelBody({
     required bool isRecording,
@@ -1438,12 +1545,18 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
             ),
           ],
         ),
-        const SizedBox(height: 6),
-        ProcessingStatusIndicator(service: widget.processingService),
+        // While recording the panel shrinks to just what the operator needs
+        // for the next parcel - status, the barcode field, and Stop - so the
+        // feed stays as visible as possible. The queue readout, the
+        // watermark backlog and the label picker are all idle-time concerns.
+        if (!isRecording) ...[
+          const SizedBox(height: 6),
+          ProcessingStatusIndicator(service: widget.processingService),
+        ],
         // Backlog tracker: older recordings whose post-save
         // watermark pass never ran (app killed mid-pass, watermark
         // disabled, ...).
-        if (_pendingWatermarkCount > 0) ...[
+        if (!isRecording && _pendingWatermarkCount > 0) ...[
           const SizedBox(height: 4),
           Row(
             children: [
@@ -1462,24 +1575,28 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
             ],
           ),
         ],
-        const SizedBox(height: 10),
-        DropdownButtonFormField<String>(
-          initialValue: _selectedLabel,
-          isDense: true,
-          decoration: const InputDecoration(
-            labelText: 'Video Label',
-            border: OutlineInputBorder(),
-            contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        if (!isRecording) const SizedBox(height: 10),
+        if (!isRecording)
+          DropdownButtonFormField<String>(
+            initialValue: _selectedLabel,
+            isDense: true,
+            // Without this the widest option sets the minimum width and
+            // overflows the narrow landscape panel.
+            isExpanded: true,
+            decoration: const InputDecoration(
+              labelText: 'Video Label',
+              border: OutlineInputBorder(),
+              contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            ),
+            items: _kLabelOptions
+                .map(
+                  (label) => DropdownMenuItem(value: label, child: Text(label)),
+                )
+                .toList(),
+            onChanged: (value) {
+              if (value != null) setState(() => _selectedLabel = value);
+            },
           ),
-          items: _kLabelOptions
-              .map(
-                (label) => DropdownMenuItem(value: label, child: Text(label)),
-              )
-              .toList(),
-          onChanged: (value) {
-            if (value != null) setState(() => _selectedLabel = value);
-          },
-        ),
         const SizedBox(height: 8),
         Row(
           children: [
@@ -1487,51 +1604,93 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
               child: TextField(
                 controller: _barcodeController,
                 focusNode: _focusNode,
-                decoration: const InputDecoration(
-                  border: OutlineInputBorder(),
+                decoration: InputDecoration(
+                  border: const OutlineInputBorder(),
                   isDense: true,
-                  hintText: 'Scan or enter barcode',
+                  // Tighter while recording: the panel is stripped back so
+                  // the feed stays visible between parcels.
+                  contentPadding: isRecording
+                      ? const EdgeInsets.symmetric(horizontal: 10, vertical: 8)
+                      : null,
+                  // Says whether the field is armed, so the operator knows
+                  // a scan will land without tapping anything.
+                  hintText: _manualEntry
+                      ? 'Type barcode'
+                      : 'Ready - scan next parcel',
                 ),
+                style: isRecording ? const TextStyle(fontSize: 14) : null,
+                // Armed: read-only so no keyboard appears, but the cursor
+                // is forced on so the operator can see it is listening.
+                readOnly: !_manualEntry,
+                showCursor: true,
+                onTap: _beginManualEntry,
                 onSubmitted: (_) => _submitBarcode(),
               ),
             ),
-            const SizedBox(width: 8),
-            IconButton.filled(
-              onPressed: _submitBarcode,
-              tooltip: 'Submit Barcode',
-              icon: const Icon(Icons.check),
-            ),
+            // A fixed-size button cannot share a row this narrow - at both
+            // 240dp and 280dp it overflowed the landscape panel. Below the
+            // field it fits at any width.
+            if (!landscape) const SizedBox(width: 8),
+            if (!landscape)
+              IconButton.filled(
+                onPressed: _submitBarcode,
+                tooltip: 'Submit Barcode',
+                icon: const Icon(Icons.check),
+              ),
           ],
         ),
+        if (landscape) ...[
+          const SizedBox(height: 8),
+          SizedBox(
+            width: double.infinity,
+            child: FilledButton.icon(
+              onPressed: _submitBarcode,
+              icon: const Icon(Icons.check),
+              label: const Text(
+                'Submit',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ),
+        ],
         const SizedBox(height: 8),
         Row(
           children: [
             // Camera scan (button-armed): shows a countdown while
             // the scan window is open. F2 is the keyboard
-            // equivalent.
-            Expanded(
-              child: ValueListenableBuilder<CameraScanState>(
-                valueListenable: widget.cameraScanner.state,
-                builder: (context, scan, _) {
-                  return FilledButton.tonalIcon(
-                    icon: Icon(
-                      scan.armed ? Icons.stop_circle : Icons.photo_camera,
-                    ),
-                    onPressed: scan.armed ? _disarmCameraScan : _armCameraScan,
-                    style: scan.armed
-                        ? FilledButton.styleFrom(
-                            backgroundColor: _kDangerColor.withValues(
-                              alpha: 0.1,
-                            ),
-                            foregroundColor: _kDangerColor,
-                          )
-                        : null,
-                    label: Text(scan.armed ? 'Scanning...' : 'Scan'),
-                  );
-                },
+            // equivalent. Hidden while recording so Stop gets the
+            // full width and is impossible to mis-tap.
+            if (!isRecording)
+              Expanded(
+                child: ValueListenableBuilder<CameraScanState>(
+                  valueListenable: widget.cameraScanner.state,
+                  builder: (context, scan, _) {
+                    return FilledButton.tonalIcon(
+                      icon: Icon(
+                        scan.armed ? Icons.stop_circle : Icons.photo_camera,
+                      ),
+                      onPressed: scan.armed
+                          ? _disarmCameraScan
+                          : _armCameraScan,
+                      style: scan.armed
+                          ? FilledButton.styleFrom(
+                              backgroundColor: _kDangerColor.withValues(
+                                alpha: 0.1,
+                              ),
+                              foregroundColor: _kDangerColor,
+                            )
+                          : null,
+                      label: Text(
+                        scan.armed ? 'Scanning...' : 'Scan',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    );
+                  },
+                ),
               ),
-            ),
-            const SizedBox(width: 8),
+            if (!isRecording) const SizedBox(width: 8),
             Expanded(
               child: FilledButton(
                 style: FilledButton.styleFrom(
@@ -1561,7 +1720,15 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
         body: Stack(
           fit: StackFit.expand,
           children: [
-            _buildPreviewArea(),
+            // Inset by the side panel in landscape: the feed sits BESIDE
+            // the controls rather than being partly covered by them.
+            Positioned(
+              left: 0,
+              top: 0,
+              bottom: 0,
+              right: _landscapePanelInset,
+              child: _buildPreviewArea(),
+            ),
             ?_buildRecordingOverlay(),
             _buildTopBar(),
             ?_buildInterruptedBanner(),

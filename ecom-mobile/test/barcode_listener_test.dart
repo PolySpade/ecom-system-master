@@ -35,6 +35,8 @@ LogicalKeyboardKey _charKey(String c) =>
     LogicalKeyboardKey(c.codeUnitAt(0));
 
 void main() {
+  suppressionTests();
+
   group('GlobalBarcodeListener', () {
     late DateTime now;
     late GlobalBarcodeListener listener;
@@ -144,6 +146,74 @@ void main() {
       // Repeat must not have been appended - only the single 'A' from the
       // initial KeyDownEvent should be in the flushed barcode.
       expect(scanned, ['A']);
+    });
+  });
+}
+
+KeyDownEvent _charDown(String c) =>
+    _keyDown(_charKey(c), character: c);
+
+KeyDownEvent _enterDown() => _keyDown(LogicalKeyboardKey.enter);
+
+void suppressionTests() {
+  group('suppression (field owns input)', () {
+    test('a suppressed listener neither buffers nor flushes', () {
+      final listener = GlobalBarcodeListener();
+      var scans = 0;
+      listener.onBarcodeScanned = (_) => scans++;
+      listener.suppressWhen = () => true;
+
+      for (final ch in ['A', 'B', '1']) {
+        listener.handleKeyEvent(_charDown(ch));
+      }
+      final consumed = listener.handleKeyEvent(_enterDown());
+
+      expect(scans, 0, reason: 'the focused field delivers this scan');
+      expect(consumed, isFalse,
+          reason: "Enter must reach the field's onSubmitted");
+    });
+
+    test('a scan interrupted by suppression does not prepend to the next',
+        () {
+      final listener = GlobalBarcodeListener();
+      final seen = <String>[];
+      listener.onBarcodeScanned = seen.add;
+      var suppressed = false;
+      listener.suppressWhen = () => suppressed;
+
+      // Half a scan arrives, then the field takes focus mid-scan.
+      listener.handleKeyEvent(_charDown('A'));
+      listener.handleKeyEvent(_charDown('B'));
+      suppressed = true;
+      listener.handleKeyEvent(_charDown('C'));
+      suppressed = false;
+
+      // A fresh scan after focus is released must be clean.
+      listener.handleKeyEvent(_charDown('9'));
+      listener.handleKeyEvent(_charDown('9'));
+      listener.handleKeyEvent(_enterDown());
+
+      expect(seen, ['99'], reason: 'no leftover AB from the aborted scan');
+    });
+
+    test('unsuppressed behaviour is unchanged', () {
+      final listener = GlobalBarcodeListener();
+      final seen = <String>[];
+      listener.onBarcodeScanned = seen.add;
+      listener.suppressWhen = () => false;
+
+      listener.handleKeyEvent(_charDown('X'));
+      listener.handleKeyEvent(_charDown('7'));
+      final consumed = listener.handleKeyEvent(_enterDown());
+
+      expect(seen, ['X7']);
+      expect(consumed, isTrue);
+    });
+
+    test('isSuppressed reports the predicate, and defaults to false', () {
+      expect(GlobalBarcodeListener().isSuppressed, isFalse);
+      final listener = GlobalBarcodeListener()..suppressWhen = () => true;
+      expect(listener.isSuppressed, isTrue);
     });
   });
 }

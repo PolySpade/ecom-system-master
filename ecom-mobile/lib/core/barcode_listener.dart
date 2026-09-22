@@ -50,6 +50,21 @@ class GlobalBarcodeListener {
 
   BarcodeScannedCallback _onBarcodeScanned = (_) {};
 
+  /// When this returns true the global handler stands down completely: no
+  /// buffering, no Enter flush.
+  ///
+  /// Needed because the two input paths are mutually exclusive. Character
+  /// events are NOT consumed here (so a focused TextField also receives
+  /// them) while Enter IS consumed (so that field's onSubmitted never
+  /// fires). With the barcode field focused for a wedge scanner, leaving
+  /// both active means the scan is buffered twice over and delivered by
+  /// whichever path wins. So whenever the field holds focus it owns the
+  /// input, and this suppresses the global path.
+  bool Function()? suppressWhen;
+
+  /// Whether the global handler is currently standing down.
+  bool get isSuppressed => suppressWhen?.call() ?? false;
+
   /// Sets the callback fired with the flushed barcode string whenever a
   /// non-empty buffer is flushed by Enter.
   set onBarcodeScanned(BarcodeScannedCallback callback) {
@@ -89,6 +104,15 @@ class GlobalBarcodeListener {
 
   bool _handleKey(KeyEvent event) {
     if (event is! KeyDownEvent) return false;
+
+    if (isSuppressed) {
+      // Drop any half-collected scan: the focused field is collecting it
+      // instead, and a stale buffer here would prepend to the next scan
+      // that arrives after focus is released.
+      _buffer.clear();
+      _lastKeyTime = null;
+      return false;
+    }
 
     final now = _clock();
     if (_lastKeyTime != null && now.difference(_lastKeyTime!) > interKeyTimeout) {

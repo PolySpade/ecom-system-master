@@ -260,6 +260,11 @@ void main() {
   /// same path a wedge scan takes.
   Future<void> scan(WidgetTester tester, String barcode) async {
     final startsBefore = cameraService.startedBarcodes.length;
+    // The field is read-only while armed for a wedge scanner (its cursor is
+    // only an indicator), so typing means tapping it into manual-entry mode
+    // first - exactly what a human does.
+    await tester.tap(find.byType(TextField));
+    await tester.pump();
     await tester.enterText(find.byType(TextField), barcode);
     await tester.pump();
     await tester.tap(find.byTooltip('Submit Barcode'));
