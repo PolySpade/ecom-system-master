@@ -15,6 +15,14 @@
              portrait or landscape at runtime from settings (app.orientation)
              via SystemChrome. A manifest value applies before Flutter starts
              and would fight the setting on every launch. -->
+        <!-- adjustNothing, not adjustResize: the soft keyboard must never
+             resize this window. The screen is a full-bleed camera feed with
+             floating controls, and resizing sliced the control panel off at
+             the keyboard line (the barcode field half-visible, Stop gone).
+             Flutter's resizeToAvoidBottomInset:false only stops Flutter
+             from adding padding - it does not stop Android resizing the
+             window, so this has to be set here. The keyboard now overlays
+             the feed instead. -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -24,7 +32,7 @@
             android:theme="@style/LaunchTheme"
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
             android:hardwareAccelerated="true"
-            android:windowSoftInputMode="adjustResize">
+            android:windowSoftInputMode="adjustNothing">
             <!-- Specifies an Android theme to apply to this Activity as soon as
                  the Android process has started. This theme is visible to the user
                  while the Flutter UI initializes. After that, this theme continues
