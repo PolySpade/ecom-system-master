@@ -86,7 +86,7 @@ enum CompressionQuality {
 const int kWatermarkOnlyCrf = 20;
 
 /// The kind of work a job represents (drives the UI label).
-enum JobKind { postSave, compress }
+enum JobKind { postSave, compress, merge }
 
 /// One saved recording to run the post-save pass over.
 class PostSaveJob {
@@ -130,6 +130,23 @@ class CompressJob {
 
   /// x264 CRF from the configured quality preset.
   final int crf;
+}
+
+/// Several segments of one logical recording, to be joined into a single
+/// file. Produced when a recording is interrupted and then resumed: Android
+/// gives no way to append to a finalized MP4, so each stretch is recorded
+/// separately and stitched afterwards.
+class MergeJob {
+  const MergeJob({required this.segmentPaths, required this.outputPath});
+
+  /// Segment files in playback order. Each is already watermarked (and
+  /// compressed, if enabled) by its own post-save pass, so the join itself
+  /// is a stream copy.
+  final List<String> segmentPaths;
+
+  /// Where the joined file lands. Normally the FIRST segment's path, so
+  /// the recording keeps the filename its barcode and start time produced.
+  final String outputPath;
 }
 
 /// Live queue state for the UI status indicator.
@@ -326,6 +343,50 @@ Future<double?> probeDurationSeconds(String path) async {
   }
 }
 
+/// Escapes a path for a concat-demuxer list file. The demuxer takes
+/// single-quoted paths, and a literal quote has to close, escape, reopen.
+String escapeConcatPath(String path) {
+  return path.replaceAll("'", r"'\''");
+}
+
+/// Renders the concat-demuxer list file contents for [segmentPaths].
+String buildConcatList(List<String> segmentPaths) {
+  // `p` is the path package alias in this library, so the callback
+  // parameter is named explicitly rather than shadowing it.
+  return segmentPaths
+      .map((segment) => "file '${escapeConcatPath(segment)}'")
+      .join('\n');
+}
+
+/// Builds the ffmpeg argument list for joining segments.
+///
+/// `-c copy` means no re-encode: the segments were produced by the same
+/// camera configuration, so their streams are already compatible and the
+/// join is lossless and fast. `-safe 0` is required because the list holds
+/// absolute paths.
+List<String> buildConcatArgs({
+  required String listPath,
+  required String outputPath,
+}) {
+  return [
+    '-y',
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    '-f',
+    'concat',
+    '-safe',
+    '0',
+    '-i',
+    listPath,
+    '-c',
+    'copy',
+    '-movflags',
+    '+faststart',
+    outputPath,
+  ];
+}
+
 /// Result of one FFmpeg invocation (seam for tests).
 class FfmpegRunResult {
   const FfmpegRunResult(this.exitCode, [this.output = '']);
@@ -400,6 +461,13 @@ class VideoProcessingService {
   /// Enqueues an in-place compression of an existing library file.
   Future<ProcessingOutcome> enqueueCompress(CompressJob job) {
     return _enqueue(JobKind.compress, () => _processCompress(job));
+  }
+
+  /// Enqueues joining the segments of an interrupted-and-resumed recording
+  /// into one file. Enqueued AFTER the segments' own post-save passes, and
+  /// the queue is FIFO, so the join always sees finished segments.
+  Future<ProcessingOutcome> enqueueMerge(MergeJob job) {
+    return _enqueue(JobKind.merge, () => _processMerge(job));
   }
 
   /// Shared queue plumbing. The returned Future completes with the job's
@@ -485,6 +553,100 @@ class VideoProcessingService {
       crf: job.crf,
       what: 'Compression',
     );
+  }
+
+  /// Joins [MergeJob.segmentPaths] into [MergeJob.outputPath].
+  ///
+  /// Stream copy, so no quality is lost and no re-encode happens. The
+  /// output cannot be written straight over a segment that ffmpeg is
+  /// reading, so it goes to a temp file which is verified and only then
+  /// swapped in; the other segments are deleted once the swap succeeds.
+  ///
+  /// On any failure every segment is left exactly as it was, so the
+  /// recording degrades to the separate files it already was rather than
+  /// being lost.
+  Future<ProcessingOutcome> _processMerge(MergeJob job) async {
+    final segments = job.segmentPaths;
+    if (segments.length < 2) {
+      _logger.warning(
+        'Merge skipped - needs at least two segments, got ${segments.length}',
+      );
+      return ProcessingOutcome.skippedNoWork;
+    }
+    for (final segment in segments) {
+      if (!File(segment).existsSync()) {
+        _logger.warning('Merge skipped - segment missing: $segment');
+        return ProcessingOutcome.failed;
+      }
+    }
+
+    final dir = p.dirname(job.outputPath);
+    final base = p.basenameWithoutExtension(job.outputPath);
+    final tmpPath = p.join(dir, '$base.merge_tmp.mp4');
+    final listPath = p.join(dir, '$base.merge_list.txt');
+    final tmpFile = File(tmpPath);
+    final listFile = File(listPath);
+    final name = p.basename(job.outputPath);
+
+    // Expected total, used to catch a join that silently dropped a segment.
+    var expectedDuration = 0.0;
+    for (final segment in segments) {
+      expectedDuration += await _probeDuration(segment) ?? 0;
+    }
+
+    try {
+      listFile.writeAsStringSync(buildConcatList(segments));
+
+      final result = await _runFfmpeg(
+        buildConcatArgs(listPath: listPath, outputPath: tmpPath),
+      );
+
+      if (result.exitCode != 0 ||
+          !tmpFile.existsSync() ||
+          tmpFile.lengthSync() == 0) {
+        _logger.warning(
+          'Merge failed for $name (exit ${result.exitCode}): '
+          '${result.output} - keeping segments separate',
+        );
+        _deleteQuietly(tmpFile);
+        return ProcessingOutcome.failed;
+      }
+
+      // Tolerance scales with segment count: each join contributes its own
+      // container rounding.
+      final merged = await _probeDuration(tmpPath);
+      if (merged != null &&
+          expectedDuration > 0 &&
+          (expectedDuration - merged).abs() >
+              maxDurationDriftSeconds * segments.length) {
+        _logger.warning(
+          'Merge produced the wrong length for $name '
+          '(${expectedDuration.toStringAsFixed(1)}s of segments -> '
+          '${merged.toStringAsFixed(1)}s) - keeping segments separate',
+        );
+        _deleteQuietly(tmpFile);
+        return ProcessingOutcome.failed;
+      }
+
+      // The output path is normally the first segment, so that file has to
+      // go before the temp can take its name.
+      for (final segment in segments) {
+        _deleteQuietly(File(segment));
+      }
+      await tmpFile.rename(job.outputPath);
+
+      _logger.info(
+        'Merged ${segments.length} segment(s) into $name '
+        '(${_mb(File(job.outputPath).lengthSync())})',
+      );
+      return ProcessingOutcome.completed;
+    } catch (e) {
+      _deleteQuietly(tmpFile);
+      _logger.error('Error merging segments into ${job.outputPath}: $e');
+      return ProcessingOutcome.failed;
+    } finally {
+      _deleteQuietly(listFile);
+    }
   }
 
   /// Re-encodes [videoPath] and replaces it with the result.

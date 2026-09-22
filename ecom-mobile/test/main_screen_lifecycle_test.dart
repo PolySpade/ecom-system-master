@@ -71,6 +71,12 @@ class _FakeCameraService extends CameraService {
   @override
   Widget buildPreview() => const SizedBox.shrink();
 
+  /// Each start gets its own file, the way real recordings do (their names
+  /// carry a timestamp) - otherwise two segments of one barcode would be
+  /// the same path and the merge would be meaningless.
+  int _startCount = 0;
+  late String videoStoragePathForTest;
+
   @override
   Future<String> startRecording(String barcode,
       {String label = 'Normal (Standard)'}) async {
@@ -79,10 +85,13 @@ class _FakeCameraService extends CameraService {
     _label = label;
     _startedAt = DateTime.now();
     startedBarcodes.add(barcode);
-    return p.join(videoStoragePathForTest, '$barcode.mp4');
+    _currentPath =
+        p.join(videoStoragePathForTest, '${++_startCount}_$barcode.mp4');
+    File(_currentPath!).writeAsStringSync('SEGMENT-$_startCount');
+    return _currentPath!;
   }
 
-  String get videoStoragePathForTest => Directory.systemTemp.path;
+  String? _currentPath;
 
   @override
   Future<StopRecordingResult> stopRecording({required String stopMethod}) async {
@@ -93,7 +102,7 @@ class _FakeCameraService extends CameraService {
       duration: 7,
       fileSizeMb: 1.5,
       labelFolder: 'Normal',
-      videoPath: p.join(videoStoragePathForTest, '$_barcode.mp4'),
+      videoPath: _currentPath!,
       barcode: _barcode ?? '',
       label: _label ?? 'Normal (Standard)',
       startTime: _startedAt ?? DateTime.now(),
@@ -161,8 +170,19 @@ void main() {
       SettingsManager(p.join(tempDir.path, 'settings.json'), logger: logger),
     );
     database = await AppDatabase.open('${tempDir.path}/database.db', logger);
-    cameraService = _FakeCameraService(tempDir.path, logger);
-    processingService = VideoProcessingService(logger);
+    cameraService = _FakeCameraService(tempDir.path, logger)
+      ..videoStoragePathForTest = tempDir.path;
+    // Fake FFmpeg: a "join" concatenates the segment markers so the test
+    // can see which segments made it in. The real binary is unavailable on
+    // the host VM.
+    processingService = VideoProcessingService(
+      logger,
+      probeDuration: (path) async => path.contains('merge_tmp') ? 14.0 : 7.0,
+      runFfmpeg: (args) async {
+        File(args.last).writeAsStringSync('JOINED');
+        return const FfmpegRunResult(0);
+      },
+    );
     scanner = CameraBarcodeScanner(
       logger,
       grabber: () async => null,
@@ -192,6 +212,22 @@ void main() {
       await tester.pump();
       await tester
           .runAsync(() => Future<void>.delayed(const Duration(milliseconds: 25)));
+    }
+    await tester.pump();
+  }
+
+  /// Pumps until the transaction table holds [count] rows. The merge runs
+  /// on the FFmpeg queue and then folds rows in a DB transaction, so a
+  /// fixed number of pumps is not enough on a loaded machine - the whole
+  /// suite runs test files in parallel.
+  Future<void> waitUntilRowCount(WidgetTester tester, int count) async {
+    for (var i = 0; i < 600; i++) {
+      final current =
+          await tester.runAsync(() => database.getRecentTransactions(limit: 10));
+      if ((current?.length ?? -1) == count) break;
+      await tester.pump();
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 25)));
     }
     await tester.pump();
   }
@@ -324,6 +360,86 @@ void main() {
     // Two rows: the interrupted one and the resumed one.
     final saved = await rows(tester);
     expect(saved, hasLength(2));
+  });
+
+  testWidgets('resuming and then stopping leaves ONE recording, joined into '
+      'a single file', (tester) async {
+    await pumpMain(tester);
+    await scan(tester, 'ABC123');
+    await background(tester);
+    await foreground(tester);
+
+    // Resume: this is the next stretch of the SAME logical recording.
+    await tester.tap(find.text('Resume'));
+    await waitUntil(tester, () => cameraService.startedBarcodes.length == 2);
+    await settle(tester, rounds: 2);
+    expect(cameraService.isRecording, isTrue);
+
+    // Ending it for real triggers the join.
+    await tester.tap(find.text('Stop'));
+    await waitUntil(tester, () => !cameraService.isRecording);
+    // Two rows exist until the join folds them into one.
+    await waitUntilRowCount(tester, 1);
+
+    final saved = await rows(tester);
+    expect(saved, hasLength(1),
+        reason: 'the two stretches must appear as one recording, not two');
+    expect(saved.single.barcode, 'ABC123');
+    expect(saved.single.durationSeconds, 14,
+        reason: 'the merged duration is the sum of both stretches (7 + 7)');
+    expect(saved.single.stopMethod, 'resumed');
+
+    // Segment 1's file survives and holds the joined result; segment 2 is
+    // gone.
+    final leftover = Directory(tempDir.path)
+        .listSync()
+        .whereType<File>()
+        .map((f) => p.basename(f.path))
+        .where((n) => n.endsWith('.mp4'))
+        .toList();
+    expect(leftover, ['1_ABC123.mp4'],
+        reason: 'one joined file remains, named from the original scan');
+    expect(File(p.join(tempDir.path, '1_ABC123.mp4')).readAsStringSync(),
+        'JOINED');
+  });
+
+  testWidgets('an ordinary recording is never put through a join',
+      (tester) async {
+    await pumpMain(tester);
+    await scan(tester, 'PLAIN01');
+    await tester.tap(find.text('Stop'));
+    await waitUntil(tester, () => !cameraService.isRecording);
+    await waitUntilRowCount(tester, 1);
+
+    final saved = await rows(tester);
+    expect(saved, hasLength(1));
+    expect(saved.single.stopMethod, 'manual',
+        reason: "a single-stretch recording keeps its own stop method");
+    expect(File(p.join(tempDir.path, '1_PLAIN01.mp4')).readAsStringSync(),
+        'SEGMENT-1',
+        reason: 'the file must not be rewritten by a pointless join');
+  });
+
+  testWidgets('dismissing the prompt keeps the stretches separate',
+      (tester) async {
+    await pumpMain(tester);
+    await scan(tester, 'ABC123');
+    await background(tester);
+    await foreground(tester);
+
+    await tester.tap(find.byTooltip('Dismiss'));
+    await settle(tester, rounds: 2);
+
+    // A later, unrelated recording must not be joined onto the abandoned
+    // stretch.
+    await scan(tester, 'OTHER99');
+    await tester.tap(find.text('Stop'));
+    await waitUntil(tester, () => !cameraService.isRecording);
+    await waitUntilRowCount(tester, 2);
+
+    final saved = await rows(tester);
+    expect(saved, hasLength(2));
+    expect(saved.map((t) => t.barcode).toSet(), {'ABC123', 'OTHER99'});
   });
 
   testWidgets('the resume banner can be dismissed', (tester) async {

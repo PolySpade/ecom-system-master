@@ -404,6 +404,51 @@ class AppDatabase {
     }
   }
 
+  /// Folds the segments of an interrupted-and-resumed recording into one
+  /// row, after their files have been joined on disk.
+  ///
+  /// [keepId] is the first segment's row - it owns the surviving file and
+  /// its name, so it keeps the barcode, label and start time the operator
+  /// originally scanned. [dropIds] are the resumed segments' rows, which
+  /// no longer have files of their own and are deleted.
+  ///
+  /// Runs in a transaction: a half-applied merge would either double-count
+  /// the footage or lose a row entirely.
+  Future<void> applyMergedRecording(
+    int keepId, {
+    required List<int> dropIds,
+    required int totalDurationSeconds,
+    required double mergedFileSizeMb,
+  }) async {
+    try {
+      await _db.transaction((txn) async {
+        await txn.update(
+          'transactions',
+          {
+            'duration_seconds': totalDurationSeconds,
+            'file_size_mb': mergedFileSizeMb,
+            // The merged file is one continuous recording again, so the
+            // interruption is no longer how it ended.
+            'stop_method': 'resumed',
+          },
+          where: 'id = ?',
+          whereArgs: [keepId],
+        );
+        for (final id in dropIds) {
+          await txn.delete('transactions', where: 'id = ?', whereArgs: [id]);
+        }
+      });
+      _logger.info(
+        'Merged ${dropIds.length + 1} segment row(s) into transaction '
+        '$keepId (${totalDurationSeconds}s, '
+        '${mergedFileSizeMb.toStringAsFixed(2)}MB)',
+      );
+    } catch (e) {
+      _logger.error('Error folding merged recording rows: $e');
+      rethrow;
+    }
+  }
+
   /// Columns [advancedSearch] accepts for ORDER BY; anything else falls
   /// back to created_at (mirrors ecom-py's valid_sort_columns whitelist -
   /// the sort column is interpolated into SQL, so it MUST be whitelisted).

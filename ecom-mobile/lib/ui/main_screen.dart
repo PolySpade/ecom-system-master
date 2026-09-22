@@ -158,6 +158,16 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
   String? _interruptedBarcode;
   String? _interruptedLabel;
 
+  /// Saved stretches of a recording that was interrupted and resumed, in
+  /// playback order. Android cannot append to a finalized MP4, so each
+  /// stretch is its own file; they are joined into one when the operator
+  /// finally stops (see [_mergeSegments]).
+  ///
+  /// Held in memory only. If the app is killed mid-sequence the segments
+  /// simply remain individual saved recordings - the behaviour before
+  /// merging existed - so nothing is ever lost, it is only un-joined.
+  final List<_RecordingSegment> _segments = [];
+
   @override
   void initState() {
     super.initState();
@@ -341,13 +351,19 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
         _selectedLabel = label;
       }
     });
+    // _segments is deliberately NOT cleared: the recording this starts is
+    // the next stretch of the same logical video, and stopping it joins
+    // them all into one file.
     _handleScannedBarcode(barcode);
   }
 
+  /// Dismissing the prompt abandons the resume, so the segments recorded so
+  /// far stay as the separate recordings they already are.
   void _dismissInterrupted() {
     setState(() {
       _interruptedBarcode = null;
       _interruptedLabel = null;
+      _segments.clear();
     });
   }
 
@@ -725,6 +741,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
         _currentTransactionId = null;
       }
       _enqueuePostProcess(stopResult, transactionId);
+      _trackSegment(stopMethod, stopResult, transactionId);
       return stopResult;
     } finally {
       if (showProgressDialog) _closeSavingDialog();
@@ -809,6 +826,81 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
       originalSizeMb: sizeBeforeMb,
       compressedSizeMb: fileSizeMb(videoPath),
     );
+  }
+
+  /// Records a just-saved stretch as a segment, and joins the chain once
+  /// the operator ends the recording for real.
+  ///
+  /// An ordinary recording (no interruption in its history) is left alone -
+  /// it is already a single file and needs no join.
+  void _trackSegment(
+    String stopMethod,
+    StopRecordingResult stopResult,
+    int? transactionId,
+  ) {
+    if (transactionId == null) return;
+    final interrupted = stopMethod == 'interrupted';
+    if (!interrupted && _segments.isEmpty) return;
+
+    _segments.add(
+      _RecordingSegment(
+        transactionId: transactionId,
+        videoPath: stopResult.videoPath,
+        durationSeconds: stopResult.duration,
+      ),
+    );
+
+    // An interruption means more is still to come - wait for the resume.
+    if (interrupted) return;
+
+    final chain = List<_RecordingSegment>.of(_segments);
+    _segments.clear();
+    unawaited(_mergeSegments(chain));
+  }
+
+  /// Joins a finished segment chain into the first segment's file and folds
+  /// their rows into one, so the library shows a single recording.
+  ///
+  /// The join is enqueued on the same serialized FFmpeg queue as the
+  /// post-save passes and is added after them, so it always runs once every
+  /// segment is watermarked and compressed. On failure the segments are
+  /// kept as separate recordings rather than lost.
+  Future<void> _mergeSegments(List<_RecordingSegment> chain) async {
+    if (chain.length < 2) return;
+    final first = chain.first;
+
+    final outcome = await widget.processingService.enqueueMerge(
+      MergeJob(
+        segmentPaths: chain.map((s) => s.videoPath).toList(),
+        // The first segment's path keeps the filename the operator's scan
+        // produced (its timestamp and barcode).
+        outputPath: first.videoPath,
+      ),
+    );
+
+    if (outcome != ProcessingOutcome.completed) {
+      if (mounted) {
+        _setStatusBar(
+          'Could not join the resumed recording - the parts were kept',
+        );
+      }
+      return;
+    }
+
+    await widget.database.applyMergedRecording(
+      first.transactionId,
+      dropIds: chain.skip(1).map((s) => s.transactionId).toList(),
+      totalDurationSeconds: chain.fold<int>(
+        0,
+        (sum, s) => sum + s.durationSeconds,
+      ),
+      mergedFileSizeMb: fileSizeMb(first.videoPath),
+    );
+
+    if (!mounted) return;
+    _setStatusBar('Joined ${chain.length} parts into one recording');
+    await _refreshWatermarkBacklog();
+    setState(() {});
   }
 
   Future<void> _manualStop() async {
@@ -1481,4 +1573,23 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
       ),
     );
   }
+}
+
+/// One saved stretch of a recording that was interrupted and resumed.
+class _RecordingSegment {
+  const _RecordingSegment({
+    required this.transactionId,
+    required this.videoPath,
+    required this.durationSeconds,
+  });
+
+  /// The row created when this stretch started recording. The first
+  /// segment's row survives the merge; the rest are deleted.
+  final int transactionId;
+
+  /// The saved file for this stretch.
+  final String videoPath;
+
+  /// Wall-clock length of this stretch, summed to get the merged total.
+  final int durationSeconds;
 }
