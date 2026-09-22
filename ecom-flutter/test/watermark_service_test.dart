@@ -170,6 +170,38 @@ void main() {
     });
   });
 
+  group('findMacosFontFile', () {
+    test('returns null when no candidate exists', () {
+      expect(
+        findMacosFontFile(
+          candidates: [p.join(tempDir.path, 'Nothing.ttf')],
+        ),
+        isNull,
+      );
+    });
+
+    test('returns the first candidate that exists, in order', () {
+      final second = File(p.join(tempDir.path, 'Verdana.ttf'))
+        ..writeAsStringSync('font');
+      final third = File(p.join(tempDir.path, 'Helvetica.ttc'))
+        ..writeAsStringSync('font');
+
+      expect(
+        findMacosFontFile(candidates: [
+          p.join(tempDir.path, 'Arial.ttf'), // missing - skipped
+          second.path,
+          third.path,
+        ]),
+        second.path,
+      );
+    });
+
+    test('the shipped candidate list prefers Arial and is absolute', () {
+      expect(macosFontCandidates.first, endsWith('/Arial.ttf'));
+      expect(macosFontCandidates.every(p.isAbsolute), isTrue);
+    });
+  });
+
   group('WatermarkService', () {
     File createVideo(String name) {
       return File(p.join(tempDir.path, name))..writeAsStringSync('ORIGINAL');

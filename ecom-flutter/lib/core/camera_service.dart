@@ -2,9 +2,14 @@
 ///
 /// Behavioral port of ecom-py/camera_handler.py's lifecycle semantics
 /// (state flags, guard exceptions, result shape, logging) - NOT its
-/// threading implementation. camera_windows' native Media Foundation
-/// CaptureEngine owns frame capture/encoding; this class only drives the
-/// plugin's start/stop API and manages file placement + bookkeeping.
+/// threading implementation. The native plugin behind [CameraBackend] owns
+/// frame capture/encoding (Media Foundation on Windows, AVFoundation on
+/// macOS); this class only drives the backend's start/stop API and manages
+/// file placement + bookkeeping.
+///
+/// Everything platform-specific lives in [CameraBackend] - this class must
+/// stay free of `Platform` branches so both platforms share one tested
+/// lifecycle.
 ///
 /// CAM-04: a periodic health monitor detects a failed/disconnected camera
 /// (controller error state) and reinitializes it with a cooldown and
@@ -15,24 +20,20 @@ library;
 import 'dart:async';
 import 'dart:io';
 
-import 'package:camera/camera.dart';
+import 'package:camera/camera.dart' show CameraDescription, ResolutionPreset;
 import 'package:flutter/widgets.dart';
 import 'package:path/path.dart' as p;
 
+import 'camera_backend.dart';
 import 'camera_controls.dart';
+import 'camera_frame_tap.dart';
 import 'file_paths.dart';
 import 'logger.dart';
 
-/// Maps a configured resolution (settings.json video.resolution_width/
-/// height, the ecom-py-compatible representation) onto the camera plugin's
-/// [ResolutionPreset] ladder - camera_windows does not accept exact WxH, so
-/// the preset closest to (and covering) the requested height is used.
-ResolutionPreset resolutionPresetFor(int width, int height) {
-  if (height <= 480) return ResolutionPreset.medium;
-  if (height <= 720) return ResolutionPreset.high;
-  if (height <= 1080) return ResolutionPreset.veryHigh;
-  return ResolutionPreset.ultraHigh;
-}
+// Re-exported so callers keep importing capture types and the resolution
+// mapping from camera_service.dart, as they did before the backend split.
+export 'camera_backend.dart'
+    show CameraBackend, CameraCaptureConfig, resolutionPresetFor;
 
 /// Result returned by [CameraService.stopRecording].
 class StopRecordingResult {
@@ -76,12 +77,18 @@ class StopRecordingResult {
 /// Thin wrapper around [CameraController]: init, start/stop recording,
 /// preview, current-recording-state getters, and auto-reinit (CAM-04).
 class CameraService {
-  CameraService(this._videoStoragePath, this._logger);
+  /// [backend] defaults to the host platform's capture driver
+  /// ([createCameraBackend]); tests inject a fake instead of a real camera.
+  CameraService(
+    this._videoStoragePath,
+    this._logger, {
+    CameraBackend? backend,
+  }) : _backend = backend ?? createCameraBackend();
 
   final String _videoStoragePath;
   final Logger _logger;
+  final CameraBackend _backend;
 
-  CameraController? _controller;
   DateTime? _recordingStartTime;
   String? _currentFilename;
   String? _currentLabel;
@@ -100,8 +107,8 @@ class CameraService {
   /// restores the operator's picture controls.
   CameraControlValues? _controlValues;
 
-  /// Raw plugin name of the initialized camera (embeds the device path
-  /// used to find the same device through DirectShow).
+  /// Raw plugin name of the initialized camera (on Windows this embeds the
+  /// device path used to find the same device through DirectShow).
   String? _currentCameraName;
   int _consecutiveFailures = 0;
   DateTime? _lastReinitTime;
@@ -139,35 +146,42 @@ class CameraService {
   DateTime? get recordingStartTime => _recordingStartTime;
 
   /// Whether a recording is currently in progress.
-  bool get isRecording => _controller?.value.isRecordingVideo ?? false;
+  bool get isRecording => _backend.isRecordingVideo;
 
-  /// Plugin camera id of the initialized camera; null before init or after
-  /// dispose. Feeds the native frame tap (camera barcode scan).
-  int? get cameraId {
-    final id = _controller?.cameraId;
-    return (id == null || id < 0) ? null : id;
-  }
+  /// Whether preview frames can be grabbed right now - the gate for the
+  /// camera-scan button.
+  bool get canGrabFrames => _backend.canGrabFrames;
+
+  /// Latest preview frame for barcode decoding, or null when none is
+  /// available right now. Never throws (callers poll it).
+  Future<GrabbedFrame?> grabFrame() => _backend.grabFrame();
+
+  /// Whether this platform's backend can apply exposure/gain/brightness
+  /// (Windows DirectShow only).
+  bool get supportsPictureControls => _backend.supportsPictureControls;
+
+  /// Capture settings this platform's backend persists but cannot apply
+  /// (for the Settings screen's notes). Empty when everything applies.
+  List<String> get unsupportedCaptureSettings =>
+      _backend.unsupportedCaptureSettings;
 
   /// Whether the periodic health monitor is currently running (CAM-04).
   bool get healthMonitorRunning => _healthTimer != null;
 
   /// Whether the camera is initialized and error-free.
-  bool get isCameraHealthy =>
-      _controller != null &&
-      _controller!.value.isInitialized &&
-      !_controller!.value.hasError;
+  bool get isCameraHealthy => _backend.isInitialized && !_backend.hasError;
 
   /// The initialized preview's aspect ratio (width / height), used by
   /// main_screen.dart to keep the preview's proportions correct while it
   /// scales with window resizing (CAM-02). Falls back to a common 4:3
   /// webcam ratio if the controller isn't initialized yet.
-  double get aspectRatio => _controller?.value.isInitialized == true
-      ? _controller!.value.aspectRatio
-      : 4 / 3;
+  double get aspectRatio => _backend.aspectRatio ?? 4 / 3;
 
-  /// Returns the list of cameras available on this machine.
+  /// Returns the list of cameras available on this machine, in the index
+  /// order the `camera.index` setting selects from. Enumeration does not
+  /// open a device, so this is safe to call while a camera is in use.
   static Future<List<CameraDescription>> listCameras() {
-    return availableCameras();
+    return createCameraBackend().listCameras();
   }
 
   /// Initializes the camera at [cameraIndex]. Must be called before
@@ -188,37 +202,15 @@ class CameraService {
     _resolutionPreset = resolutionPreset;
     _fps = fps;
     _videoBitrate = videoBitrate;
-    final cameras = await availableCameras();
-    if (cameras.isEmpty) {
-      throw StateError('No cameras available');
-    }
-    final index = cameraIndex < cameras.length ? cameraIndex : 0;
-    final description = cameras[index];
-
-    final controller = CameraController(
-      description,
-      resolutionPreset,
-      enableAudio: false,
-      fps: fps,
-      videoBitrate: videoBitrate,
+    await _backend.init(
+      cameraIndex,
+      CameraCaptureConfig(
+        resolutionPreset: resolutionPreset,
+        fps: fps,
+        videoBitrate: videoBitrate,
+      ),
     );
-    try {
-      await controller.initialize();
-    } catch (_) {
-      // camera_windows keeps the native camera registered even when
-      // initialize() fails partway (create succeeded, start failed).
-      // Dispose the failed controller to free the device id - otherwise
-      // every later attempt fails with "Camera with given device id
-      // already exists" until the app is restarted.
-      try {
-        await controller.dispose();
-      } catch (e) {
-        _logger.warning('Disposing failed camera controller: $e');
-      }
-      rethrow;
-    }
-    _controller = controller;
-    _currentCameraName = description.name;
+    _currentCameraName = _backend.cameraName;
     _consecutiveFailures = 0;
     // A settings-driven reinitialize() goes through dispose(); clear the
     // flag so the health monitor resumes watching the new controller.
@@ -240,7 +232,17 @@ class CameraService {
   String? _applyStoredControls() {
     final values = _controlValues;
     final cameraName = _currentCameraName;
-    if (values == null || cameraName == null || _controller == null) {
+    if (values == null || cameraName == null || !_backend.isInitialized) {
+      return null;
+    }
+    if (!_backend.supportsPictureControls) {
+      // macOS (AVFoundation): the values stay stored for parity and for a
+      // later Windows run, but there is no driver-level property set to
+      // push them to. Logged once per (re)init, not per settings change.
+      _logger.info(
+        'Camera picture controls are not supported on this platform '
+        '(stored: $values)',
+      );
       return null;
     }
     try {
@@ -313,16 +315,12 @@ class CameraService {
         }
       }
 
-      // Release the existing controller.
-      final old = _controller;
-      _controller = null;
+      // Release the existing camera.
       onCameraStateChanged?.call();
-      if (old != null) {
-        try {
-          await old.dispose();
-        } catch (_) {
-          // Disposal failures on a dead device are expected.
-        }
+      try {
+        await _backend.dispose();
+      } catch (_) {
+        // Disposal failures on a dead device are expected.
       }
 
       await init(
@@ -412,13 +410,12 @@ class CameraService {
   /// via the `hflip` ffmpeg filter in watermark_service.dart's
   /// buildRecordingPostFilter so the two stay visually consistent.
   Widget buildPreview() {
-    final controller = _controller;
-    if (controller == null || !controller.value.isInitialized) {
+    if (!_backend.isInitialized) {
       return const SizedBox.shrink();
     }
     return Transform.flip(
       flipX: true,
-      child: CameraPreview(controller),
+      child: _backend.buildPreview(),
     );
   }
 
@@ -429,8 +426,7 @@ class CameraService {
     String barcode, {
     String label = 'Normal (Standard)',
   }) async {
-    final controller = _controller;
-    if (controller == null) {
+    if (!_backend.isInitialized) {
       throw StateError('Camera not initialized');
     }
     if (isRecording) {
@@ -441,7 +437,7 @@ class CameraService {
     final videoPath = buildVideoPath(_videoStoragePath, barcode, labelFolder);
 
     try {
-      await controller.startVideoRecording();
+      await _backend.startRecording(videoPath);
 
       _currentFilename = p.basename(videoPath);
       _currentLabel = label;
@@ -461,20 +457,19 @@ class CameraService {
     }
   }
 
-  /// Stops the in-progress recording, moving the plugin's output file to
-  /// the target `videos/YYYY-MM-DD/<Label>/...mp4` path if needed. Throws
-  /// a [StateError] if not currently recording. Clears
-  /// [currentFilename]/[currentLabel].
+  /// Stops the in-progress recording, moving the backend's output file to
+  /// the target `videos/YYYY-MM-DD/<Label>/...mp4` path when the backend
+  /// wrote it elsewhere. Throws a [StateError] if not currently recording.
+  /// Clears [currentFilename]/[currentLabel].
   Future<StopRecordingResult> stopRecording({
     required String stopMethod,
   }) async {
-    final controller = _controller;
-    if (controller == null || !isRecording) {
+    if (!isRecording) {
       throw StateError('Not currently recording');
     }
 
     try {
-      final xfile = await controller.stopVideoRecording();
+      final writtenPath = await _backend.stopRecording();
 
       final filename = _currentFilename!;
       final labelFolder = _currentLabelFolder ?? 'Normal';
@@ -483,12 +478,13 @@ class CameraService {
       final targetPath = _targetVideoPath!;
       final startTime = _recordingStartTime!;
 
-      // Move the plugin's output file to the target path if it wrote
-      // elsewhere. Rename first (instant on the same volume - keeps the
-      // save non-blocking, REC-04); fall back to copy+delete across
-      // volumes.
-      if (xfile.path != targetPath) {
-        final sourceFile = File(xfile.path);
+      // Move the backend's output file to the target path if it wrote
+      // elsewhere (camera_windows picks its own file; camera_macos writes
+      // straight to the target). Rename first (instant on the same volume -
+      // keeps the save non-blocking, REC-04); fall back to copy+delete
+      // across volumes.
+      if (writtenPath != null && writtenPath != targetPath) {
+        final sourceFile = File(writtenPath);
         if (await sourceFile.exists()) {
           try {
             await sourceFile.rename(targetPath);
@@ -537,11 +533,10 @@ class CameraService {
     _recordingStartTime = null;
   }
 
-  /// Releases the camera controller and stops the health monitor.
+  /// Releases the camera and stops the health monitor.
   Future<void> dispose() async {
     _disposed = true;
     stopHealthMonitor();
-    await _controller?.dispose();
-    _controller = null;
+    await _backend.dispose();
   }
 }

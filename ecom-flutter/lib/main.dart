@@ -14,7 +14,6 @@ import 'core/barcode_handler.dart';
 import 'core/barcode_listener.dart';
 import 'core/camera_barcode_scanner.dart';
 import 'core/camera_controls.dart';
-import 'core/camera_frame_tap.dart';
 import 'core/camera_service.dart';
 import 'core/config.dart';
 import 'core/database.dart';
@@ -105,17 +104,13 @@ Future<void> main() async {
   final barcodeHandler = BarcodeHandler();
   final barcodeListener = GlobalBarcodeListener();
 
-  // Camera barcode scan (button-armed): grabs preview frames through the
-  // vendored plugin's frame tap and decodes with zxing. The decoded value
-  // feeds the SAME processBarcode path as the USB wedge.
-  final frameTap = CameraFrameTap();
+  // Camera barcode scan (button-armed): grabs preview frames from whichever
+  // capture backend this platform uses (the vendored plugin's frame tap on
+  // Windows, camera_macos' image stream on macOS) and decodes with zxing.
+  // The decoded value feeds the SAME processBarcode path as the USB wedge.
   final cameraScanner = CameraBarcodeScanner(
     logger,
-    grabber: () async {
-      final id = cameraService.cameraId;
-      if (id == null) return null;
-      return frameTap.grabFrame(id);
-    },
+    grabber: cameraService.grabFrame,
     decoder: decodeGrabbedFrame,
   );
 

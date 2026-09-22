@@ -18,6 +18,58 @@ void main() {
     }
   });
 
+  group('defaultBaseDir', () {
+    test('macOS uses Application Support, never the app bundle', () {
+      final home = p.join(tempDir.path, 'home');
+
+      final baseDir = Config.defaultBaseDir(
+        isMacOS: true,
+        environment: {'HOME': home},
+      );
+
+      expect(
+        baseDir,
+        p.join(home, 'Library', 'Application Support', 'ecom_flutter'),
+      );
+      expect(Directory(baseDir).existsSync(), isTrue,
+          reason: 'the data directory must be created on demand');
+      expect(baseDir.contains('.app'), isFalse,
+          reason: 'writing inside the bundle breaks the code signature');
+    });
+
+    test('macOS without HOME falls back instead of throwing at startup', () {
+      final baseDir = Config.defaultBaseDir(
+        isMacOS: true,
+        environment: const {},
+      );
+
+      expect(baseDir, p.dirname(Platform.resolvedExecutable));
+    });
+
+    test('other platforms keep the beside-the-executable layout', () {
+      expect(
+        Config.defaultBaseDir(isMacOS: false, environment: const {}),
+        p.dirname(Platform.resolvedExecutable),
+      );
+    });
+
+    test('storage paths resolve under the chosen base dir', () {
+      final home = p.join(tempDir.path, 'home');
+      final baseDir = Config.defaultBaseDir(
+        isMacOS: true,
+        environment: {'HOME': home},
+      );
+
+      final config = Config.loadFrom(baseDir);
+
+      // Relative defaults follow the base dir; the folder layout under it is
+      // unchanged, so archives stay ecom-py-compatible.
+      expect(config.videoStoragePath, p.join(baseDir, 'videos'));
+      expect(config.databasePath, p.join(baseDir, 'database.db'));
+      expect(config.logPath, p.join(baseDir, 'logs'));
+    });
+  });
+
   test('compression defaults mirror ecom-py settings_manager.py', () {
     final config = Config.loadFrom(tempDir.path);
 

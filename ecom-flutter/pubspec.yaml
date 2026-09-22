@@ -36,6 +36,11 @@ dependencies:
   cupertino_icons: ^1.0.8
   camera: ^0.12.0+1
   camera_windows: ^0.2.6+4
+  # macOS capture backend. The first-party `camera` plugin has no macOS
+  # implementation (android/ios/web only, plus camera_windows above), so the
+  # macOS build drives this AVFoundation plugin through CameraBackend
+  # instead. macOS-only: it contributes nothing to the Windows build.
+  camera_macos: ^0.1.1
   sqflite_common_ffi: 2.4.0+3
   window_manager: ^0.5.2
   win32: ^6.3.0

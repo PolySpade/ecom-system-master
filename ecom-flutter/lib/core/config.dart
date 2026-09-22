@@ -8,10 +8,17 @@
 /// [SettingsManager] (backed by settings.json, deep-merged over defaults),
 /// so changes made through the Settings screen propagate to these getters
 /// without a restart - the Dart equivalent of config.reload_config().
+///
+/// macOS is the one deliberate deviation - see [Config.defaultBaseDir]: an
+/// app bundle is read-only in practice, so "beside the executable" would put
+/// settings.json, the database, logs, and videos INSIDE
+/// `ecom_flutter.app/Contents/MacOS/`, which breaks the code signature and
+/// fails outright for an app installed in /Applications.
 library;
 
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:path/path.dart' as p;
 
 import 'settings_manager.dart';
@@ -35,11 +42,45 @@ class Config {
   /// matching ecom-py's `sys.frozen` "beside the executable" behavior.
   String get baseDir => _baseDir;
 
-  /// Loads config from `settings.json` beside [Platform.resolvedExecutable],
-  /// deep-merging over full defaults. Tolerates a missing/invalid file by
-  /// falling back to defaults entirely (T-01-03 mitigation).
+  /// Loads config from `settings.json` in [defaultBaseDir], deep-merging
+  /// over full defaults. Tolerates a missing/invalid file by falling back to
+  /// defaults entirely (T-01-03 mitigation).
   static Config load() {
-    return loadFrom(p.dirname(Platform.resolvedExecutable));
+    return loadFrom(defaultBaseDir());
+  }
+
+  /// The per-platform data directory:
+  ///
+  /// - Windows (and anything else): the directory containing the running
+  ///   executable, matching ecom-py's `sys.frozen` behavior, so a portable
+  ///   install keeps `settings.json`, `videos/`, `database.db`, and `logs/`
+  ///   beside the .exe.
+  /// - macOS: `~/Library/Application Support/ecom_flutter`, because an app
+  ///   bundle must not be written into. The directory is created on demand;
+  ///   the internal layout underneath it is identical, so archives stay
+  ///   ecom-py-compatible.
+  ///
+  /// [environment] and [isMacOS] are injectable so both branches are
+  /// testable from any host.
+  @visibleForTesting
+  static String defaultBaseDir({
+    Map<String, String>? environment,
+    bool? isMacOS,
+  }) {
+    final onMacOS = isMacOS ?? Platform.isMacOS;
+    final env = environment ?? Platform.environment;
+    if (!onMacOS) {
+      return p.dirname(Platform.resolvedExecutable);
+    }
+    final home = env['HOME'];
+    if (home == null || home.isEmpty) {
+      // No HOME to anchor to (launchd context without one): fall back to the
+      // old behavior rather than throwing at startup.
+      return p.dirname(Platform.resolvedExecutable);
+    }
+    final dir = p.join(home, 'Library', 'Application Support', 'ecom_flutter');
+    Directory(dir).createSync(recursive: true);
+    return dir;
   }
 
   /// Same as [load] but with an explicit base directory, so the

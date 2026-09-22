@@ -12,7 +12,6 @@
 library;
 
 import 'dart:async';
-import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -28,6 +27,7 @@ import '../core/database.dart';
 import '../core/disk_space.dart';
 import '../core/file_paths.dart';
 import '../core/scan_queue.dart';
+import '../core/video_actions.dart';
 import '../core/video_compressor.dart';
 import '../core/watermark_service.dart';
 import '../models/transaction.dart';
@@ -192,7 +192,7 @@ class _MainScreenState extends State<MainScreen> with WindowListener {
   }
 
   void _armCameraScan() {
-    if (widget.cameraService.cameraId == null) {
+    if (!widget.cameraService.canGrabFrames) {
       _setStatusBar('Camera scan unavailable - camera not ready');
       return;
     }
@@ -678,7 +678,12 @@ class _MainScreenState extends State<MainScreen> with WindowListener {
       );
       return;
     }
-    await Process.start('explorer.exe', [path]);
+    // video_actions picks the per-platform shell handoff (Explorer on
+    // Windows, `open` on macOS) and reports failures instead of throwing.
+    final error = await openVideo(path);
+    if (error != null) {
+      await _showErrorDialog('Error', error);
+    }
   }
 
   Future<void> _showRecordingInFolder(Transaction t) async {
@@ -690,7 +695,10 @@ class _MainScreenState extends State<MainScreen> with WindowListener {
       );
       return;
     }
-    await Process.start('explorer.exe', ['/select,', path]);
+    final error = await showInFolder(path);
+    if (error != null) {
+      await _showErrorDialog('Error', error);
+    }
   }
 
   // ---------------------------------------------------------------------

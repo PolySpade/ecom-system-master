@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- The App Sandbox is OFF deliberately (see macos/README-macos.md):
+	     the app spawns an external FFmpeg binary found on PATH/Homebrew and
+	     reads/writes an operator-configured video folder anywhere on disk.
+	     A sandboxed build can do neither without user-selected-file scoping
+	     for every path, which the ecom-py-compatible folder layout rules
+	     out. This app is distributed internally, not through the App Store. -->
+	<key>com.apple.security.app-sandbox</key>
+	<false/>
+	<!-- Retained so a future sandboxed build only has to flip the flag above. -->
+	<key>com.apple.security.device.camera</key>
+	<true/>
+	<key>com.apple.security.files.user-selected.read-write</key>
+	<true/>
+	<key>com.apple.security.cs.allow-jit</key>
+	<true/>
+	<key>com.apple.security.network.server</key>
+	<true/>
+</dict>
+</plist>

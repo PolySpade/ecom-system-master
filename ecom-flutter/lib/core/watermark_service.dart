@@ -58,6 +58,17 @@ const List<String> _fontCandidates = [
   'calibri.ttf',
 ];
 
+/// Full paths checked in order on macOS. Arial ships in Supplemental on
+/// every modern macOS; Helvetica is a `.ttc` collection, which freetype
+/// (and therefore drawtext) reads by taking its first face.
+const List<String> macosFontCandidates = [
+  '/System/Library/Fonts/Supplemental/Arial.ttf',
+  '/Library/Fonts/Arial.ttf',
+  '/System/Library/Fonts/Supplemental/Verdana.ttf',
+  '/System/Library/Fonts/Helvetica.ttc',
+  '/System/Library/Fonts/Geneva.ttf',
+];
+
 /// Returns the first available Windows font file usable by drawtext, or
 /// null when none exists. [fontsDir] is overridable for tests.
 String? findWindowsFontFile({String fontsDir = r'C:\Windows\Fonts'}) {
@@ -68,6 +79,27 @@ String? findWindowsFontFile({String fontsDir = r'C:\Windows\Fonts'}) {
     }
   }
   return null;
+}
+
+/// Returns the first available macOS font file usable by drawtext, or null
+/// when none exists. [candidates] is overridable for tests.
+String? findMacosFontFile({List<String> candidates = macosFontCandidates}) {
+  for (final path in candidates) {
+    if (File(path).existsSync()) {
+      return path;
+    }
+  }
+  return null;
+}
+
+/// Returns a drawtext-usable font file for the host platform, or null when
+/// none is found - in which case the recording is left unwatermarked
+/// rather than failed (see the failure policy above).
+String? findSystemFontFile() {
+  if (Platform.isMacOS) {
+    return findMacosFontFile();
+  }
+  return findWindowsFontFile();
 }
 
 /// Escapes [text] for use inside a single-quoted drawtext `text='...'`
@@ -160,7 +192,7 @@ String buildRecordingPostFilter({
     parts.add('scale=-2:min($targetHeight\\,ih)');
   }
 
-  final font = fontFile ?? findWindowsFontFile();
+  final font = fontFile ?? findSystemFontFile();
   if (font != null && startTime != null) {
     parts.add(
       buildWatermarkFilter(
@@ -214,7 +246,7 @@ class WatermarkService {
     String? Function()? findFont,
   }) : _findFfmpeg = findFfmpeg ?? FfmpegLocator.findFfmpeg,
        _runProcess = runProcess ?? ((exe, args) => Process.run(exe, args)),
-       _findFont = findFont ?? findWindowsFontFile;
+       _findFont = findFont ?? findSystemFontFile;
 
   final Logger _logger;
   final Future<String?> Function() _findFfmpeg;

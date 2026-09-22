@@ -1,5 +1,6 @@
 /// On-device verification that each camera-related setting actually takes
-/// effect on real hardware (Windows / Media Foundation).
+/// effect on real hardware (Windows / Media Foundation, or macOS /
+/// AVFoundation).
 ///
 /// Drives CameraService.reinitialize() - the exact code path Settings >
 /// Save & Apply uses (SET-08) - through every resolution preset, FPS
@@ -9,10 +10,13 @@
 ///
 /// Run with a camera attached:
 ///   flutter test integration_test/camera_settings_test.dart -d windows
+///   flutter test integration_test/camera_settings_test.dart -d macos
 ///
-/// Exposure / gain / brightness are NOT covered: camera_windows has no API
-/// for them, so there is no code path to exercise (they are persisted-only,
-/// as the Camera tab's warning banner states).
+/// The exposure/brightness cases below drive the DirectShow property sets,
+/// which exist on Windows only; on macOS `applyControls` returns null and
+/// those cases self-skip with a line in the report. FPS and bitrate are
+/// likewise report-only on macOS, where camera_macos exposes no such knob -
+/// see macos/README-macos.md.
 library;
 
 import 'dart:convert';
@@ -24,12 +28,34 @@ import 'package:integration_test/integration_test.dart';
 
 import 'package:ecom_flutter/core/camera_controls.dart';
 import 'package:ecom_flutter/core/camera_service.dart';
+import 'package:ecom_flutter/core/ffmpeg_locator.dart';
 import 'package:ecom_flutter/core/logger.dart';
 
-/// Bundled ffprobe (beside the dev build's ffmpeg.exe).
-const String _ffprobe =
+/// ffprobe/ffmpeg used to measure what the camera actually produced.
+/// Resolved at runtime through the app's own discovery (bundled dir,
+/// Homebrew/common install paths, then PATH) so this suite runs on any
+/// machine; [_kWindowsDevFfprobe] is only a last-resort fallback for the
+/// Windows dev build's bundled copy.
+late final String _ffprobe;
+late final String _ffmpeg;
+
+const String _kWindowsDevFfprobe =
     r'C:\Users\Donald\Documents\Coding Project\ecom-system-master'
     r'\ecom-flutter\build\windows\x64\runner\Debug\ffmpeg\bin\ffprobe.exe';
+
+/// Locates ffprobe/ffmpeg, failing the run with a clear message rather than
+/// an exit-code-2 mystery when FFmpeg is not installed.
+Future<void> _resolveFfmpegTools() async {
+  final probe = await FfmpegLocator.findFfprobe() ??
+      (File(_kWindowsDevFfprobe).existsSync() ? _kWindowsDevFfprobe : null);
+  expect(probe, isNotNull,
+      reason: 'ffprobe not found - install FFmpeg (brew install ffmpeg) or '
+          'bundle it beside the executable');
+  _ffprobe = probe!;
+  _ffmpeg = await FfmpegLocator.findFfmpeg() ??
+      probe.replaceFirst(RegExp(r'ffprobe(\.exe)?$'),
+          Platform.isWindows ? 'ffmpeg.exe' : 'ffmpeg');
+}
 
 /// Seconds of video captured per configuration.
 const Duration _clipLength = Duration(seconds: 3);
@@ -79,8 +105,7 @@ Future<_ProbeResult> _probe(String videoPath) async {
 /// Mean luma (Y average, 0-255) across all frames of [videoPath], measured
 /// with ffmpeg's signalstats filter.
 Future<double> _meanLuma(String videoPath) async {
-  final ffmpeg = _ffprobe.replaceFirst('ffprobe.exe', 'ffmpeg.exe');
-  final result = await Process.run(ffmpeg, [
+  final result = await Process.run(_ffmpeg, [
     '-i', videoPath,
     '-vf', 'signalstats,metadata=print:file=-',
     '-f', 'null', '-',
@@ -105,6 +130,7 @@ void main() {
   final report = <String>[];
 
   setUpAll(() async {
+    await _resolveFfmpegTools();
     tempDir = Directory.systemTemp.createTempSync('camera_hw_test_');
     logger = Logger('hw_test', '${tempDir.path}/logs/app.log');
     service = CameraService(tempDir.path, logger);

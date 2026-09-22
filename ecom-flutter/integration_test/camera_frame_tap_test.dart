@@ -1,12 +1,17 @@
-/// On-device verification of the ECOM PATCH(frame-tap): grabs real preview
-/// frames from the vendored camera_windows plugin, both idle and DURING an
-/// active recording (the full-parity requirement of the camera barcode
-/// scan design), and runs one frame through the zxing decode pipeline to
-/// prove the BGRA plumbing end-to-end (no barcode in view -> null, no
-/// crash).
+/// On-device verification of the preview frame grab that feeds the camera
+/// barcode scan: grabs real frames both idle and DURING an active recording
+/// (the full-parity requirement of the camera-scan design), and runs one
+/// frame through the zxing decode pipeline to prove the BGRA plumbing
+/// end-to-end (no barcode in view -> null, no crash).
+///
+/// Goes through [CameraService.grabFrame] rather than a plugin channel
+/// directly, so the same test covers whichever backend the host platform
+/// uses: the vendored camera_windows ECOM PATCH(frame-tap) on Windows, and
+/// camera_macos' image stream on macOS.
 ///
 /// Run with a camera attached:
 ///   flutter test integration_test/camera_frame_tap_test.dart -d windows
+///   flutter test integration_test/camera_frame_tap_test.dart -d macos
 library;
 
 import 'dart:io';
@@ -25,7 +30,22 @@ void main() {
   late Directory tempDir;
   late Logger logger;
   late CameraService service;
-  final tap = CameraFrameTap();
+
+  /// Polls [CameraService.grabFrame] until a frame arrives or [timeout]
+  /// elapses. Both backends legitimately return null for the first few
+  /// attempts - Windows before the preview has pumped a frame, macOS until
+  /// the image stream it starts on the first call delivers one.
+  Future<GrabbedFrame?> grabWithin([
+    Duration timeout = const Duration(seconds: 5),
+  ]) async {
+    final deadline = DateTime.now().add(timeout);
+    while (DateTime.now().isBefore(deadline)) {
+      final frame = await service.grabFrame();
+      if (frame != null) return frame;
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+    }
+    return null;
+  }
 
   setUpAll(() async {
     tempDir = Directory.systemTemp.createTempSync('frame_tap_hw_test_');
@@ -44,13 +64,14 @@ void main() {
   });
 
   test('grabs a preview frame while idle', () async {
-    final id = service.cameraId;
-    expect(id, isNotNull, reason: 'camera failed to initialize');
+    expect(service.canGrabFrames, isTrue,
+        reason: 'camera failed to initialize');
 
-    final frame = await tap.grabFrame(id!);
-    expect(frame, isNotNull, reason: 'frame tap returned no frame');
+    final frame = await grabWithin();
+    expect(frame, isNotNull, reason: 'no preview frame was served');
     expect(frame!.width, greaterThan(0));
     expect(frame.height, greaterThan(0));
+    // Tightly-packed BGRA is what barcode_decoder.dart assumes.
     expect(frame.bytes.length, frame.width * frame.height * 4);
     // ignore: avoid_print
     print('idle frame: ${frame.width}x${frame.height}');
@@ -60,10 +81,10 @@ void main() {
     await service.startRecording('PARITY', label: 'Normal (Standard)');
     await Future<void>.delayed(const Duration(seconds: 1));
 
-    final frame = await tap.grabFrame(service.cameraId!);
+    final frame = await grabWithin();
 
     expect(frame, isNotNull,
-        reason: 'frame tap must keep serving frames mid-recording');
+        reason: 'frames must keep being served mid-recording');
     expect(frame!.width, greaterThan(0));
     // ignore: avoid_print
     print('mid-recording frame: ${frame.width}x${frame.height}');
@@ -73,7 +94,7 @@ void main() {
   });
 
   test('a grabbed frame runs through the zxing decode pipeline', () async {
-    final frame = await tap.grabFrame(service.cameraId!);
+    final frame = await grabWithin();
     expect(frame, isNotNull);
 
     // No barcode is expected in view; the point is that a REAL camera

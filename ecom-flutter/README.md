@@ -1,6 +1,19 @@
 # ecom_flutter
 
-A new Flutter project.
+Ecom Video Tracker — barcode-triggered product video recording for packing
+stations. A Flutter port of the Python/Tkinter app in `../ecom-py`.
+
+## Platforms
+
+- **Windows** — the primary deployment target (`windows/`). Capture runs
+  through the vendored, patched `camera_windows` plugin in
+  `packages/camera_windows`.
+- **macOS** — see [`macos/README-macos.md`](macos/README-macos.md) for
+  prerequisites, the sandbox decision, where app data lives, and the list of
+  behaviors that differ. Building it requires a Mac with Xcode.
+
+FFmpeg must be present at runtime on both platforms (watermarking and
+compression).
 
 ## Getting Started
 

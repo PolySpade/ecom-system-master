@@ -29,6 +29,7 @@ void main() {
   });
 
   tearDown(() {
+    FfmpegLocator.debugPlatformOverride = null;
     FfmpegLocator.debugBaseDirOverride = null;
     FfmpegLocator.debugCommonPathsOverride = null;
     FfmpegLocator.debugEnvironmentOverride = null;
@@ -103,6 +104,90 @@ void main() {
 
     expect(await FfmpegLocator.findFfmpeg(), isNull);
     expect(await FfmpegLocator.findFfprobe(), p.normalize(probe.path));
+  });
+
+  group('per-platform candidates', () {
+    /// The candidate list for a platform, with the tempdir base but the
+    /// REAL common paths (so the platform's install locations show up).
+    List<String> candidatesFor(FfmpegHostPlatform platform) {
+      FfmpegLocator.debugPlatformOverride = platform;
+      FfmpegLocator.debugCommonPathsOverride = null;
+      FfmpegLocator.debugEnvironmentOverride = {'PATH': ''};
+      return FfmpegLocator.debugCandidatePaths('ffmpeg');
+    }
+
+    test('macOS checks Homebrew, MacPorts, and the bundle Resources dir', () {
+      final candidates = candidatesFor(FfmpegHostPlatform.macos);
+
+      expect(candidates, contains('/opt/homebrew/bin/ffmpeg'));
+      expect(candidates, contains('/usr/local/bin/ffmpeg'));
+      expect(candidates, contains('/opt/local/bin/ffmpeg'));
+      // Contents/MacOS/<exe> -> Contents/Resources/ffmpeg
+      expect(
+        candidates.any((c) => c.endsWith(p.join('Resources', 'ffmpeg'))),
+        isTrue,
+        reason: 'a bundled binary in Contents/Resources must be found',
+      );
+      // No Windows-only paths or suffixes leak in.
+      expect(candidates.any((c) => c.contains('Program Files')), isFalse);
+      expect(candidates.any((c) => c.endsWith('.exe')), isFalse);
+    });
+
+    test('bundled candidates still come before installed ones on macOS', () {
+      final candidates = candidatesFor(FfmpegHostPlatform.macos);
+      final bundled = candidates.indexWhere(
+        (c) => c.startsWith(FfmpegLocator.debugBaseDirOverride!),
+      );
+      final homebrew = candidates.indexOf('/opt/homebrew/bin/ffmpeg');
+
+      expect(bundled, isNonNegative);
+      expect(bundled, lessThan(homebrew));
+    });
+
+    test('Windows keeps its .exe suffix and install paths', () {
+      final candidates = candidatesFor(FfmpegHostPlatform.windows);
+
+      expect(candidates.every((c) => c.endsWith('.exe')), isTrue);
+      // p.join uses the HOST separator, so match the directory prefix
+      // rather than a hardcoded backslash path.
+      expect(
+        candidates.any((c) => c.startsWith(r'C:\ffmpeg\bin')),
+        isTrue,
+      );
+      expect(candidates.any((c) => c.contains('homebrew')), isFalse);
+      expect(candidates.any((c) => c.contains('Resources')), isFalse);
+    });
+
+    test('other platforms get no common install paths', () {
+      final candidates = candidatesFor(FfmpegHostPlatform.other);
+
+      expect(candidates.any((c) => c.contains('homebrew')), isFalse);
+      expect(candidates.any((c) => c.contains('Program Files')), isFalse);
+    });
+
+    test('PATH is split with the platform separator', () {
+      FfmpegLocator.debugPlatformOverride = FfmpegHostPlatform.macos;
+      FfmpegLocator.debugCommonPathsOverride = [];
+      FfmpegLocator.debugEnvironmentOverride = {'PATH': '/one:/two'};
+      expect(
+        FfmpegLocator.debugCandidatePaths('ffmpeg'),
+        containsAll(<String>['/one/ffmpeg', '/two/ffmpeg']),
+      );
+
+      FfmpegLocator.debugPlatformOverride = FfmpegHostPlatform.windows;
+      FfmpegLocator.debugEnvironmentOverride = {'PATH': r'C:\one;C:\two'};
+      // p.join uses the HOST separator, so assert the PATH entry was split
+      // on ';' rather than the exact slash the join produced.
+      final windowsCandidates = FfmpegLocator.debugCandidatePaths('ffmpeg');
+      expect(
+        windowsCandidates.where((c) => c.startsWith(r'C:\one')).length,
+        1,
+      );
+      expect(
+        windowsCandidates.where((c) => c.startsWith(r'C:\two')).length,
+        1,
+      );
+    });
   });
 
   test('result is cached until resetCache()', () async {

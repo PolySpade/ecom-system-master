@@ -29,8 +29,9 @@ const List<(String, int, int)> _kResolutionPresets = [
 ];
 
 /// Codec options, matching SettingsDialog.CODEC_OPTIONS. The setting is
-/// persisted for ecom-py parity (SET-03); the Windows capture backend
-/// (Media Foundation via camera_windows) chooses the actual encoder.
+/// persisted for ecom-py parity (SET-03); the platform's capture backend
+/// (Media Foundation on Windows, AVFoundation on macOS) chooses the actual
+/// encoder.
 const List<(String, String)> _kCodecOptions = [
   ('MP4V (Recommended)', 'mp4v'),
   ('H264', 'avc1'),
@@ -335,8 +336,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
         const SizedBox(height: 4),
         Text(
-          'Note: the Windows capture backend maps the resolution to its '
-          'nearest supported preset.',
+          'Note: the capture backend maps the resolution to its nearest '
+          'supported preset.',
           style: TextStyle(fontSize: 11, color: Colors.grey.shade600),
         ),
         const SizedBox(height: 16),
@@ -362,6 +363,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           'compression; the camera default writes ~15-19 Mbit/s.',
           style: TextStyle(fontSize: 11, color: Colors.grey.shade600),
         ),
+        _buildUnsupportedNote('bitrate'),
         const SizedBox(height: 16),
         const Text('FPS (Frames Per Second):',
             style: TextStyle(fontWeight: FontWeight.bold)),
@@ -375,6 +377,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           onSelectionChanged: (selection) =>
               setState(() => _fps = selection.first),
         ),
+        _buildUnsupportedNote('frame rate'),
         const SizedBox(height: 16),
         DropdownButtonFormField<String>(
           initialValue: _codec,
@@ -390,18 +393,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
         const SizedBox(height: 4),
         Text(
-          'Persisted for ecom-py parity; the Windows capture backend '
-          '(Media Foundation) selects the actual recording encoder. '
-          'Higher resolution and FPS require more storage.',
+          'Persisted for ecom-py parity; the capture backend selects the '
+          'actual recording encoder. Higher resolution and FPS require '
+          'more storage.',
           style: TextStyle(fontSize: 11, color: Colors.grey.shade600),
         ),
       ],
     );
   }
 
-  /// camera_windows appends the raw device path to the friendly name
-  /// (e.g. "4k Camera <\\?\usb#vid_..&pid_..#..{guid}\global>"); show only
-  /// the human-readable part, matching ecom-py's camera list (SET-02).
+  /// Both backends append the raw device identifier to the friendly name -
+  /// camera_windows the device path (e.g.
+  /// "4k Camera <\\?\usb#vid_..&pid_..#..{guid}\global>"), the macOS
+  /// backend the AVFoundation deviceId (see
+  /// `cameraDescriptionForMacosDevice`). Show only the human-readable part,
+  /// matching ecom-py's camera list (SET-02).
   static String _cameraDisplayName(String rawName) {
     final cut = rawName.indexOf(' <');
     return cut > 0 ? rawName.substring(0, cut) : rawName;
@@ -476,29 +482,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         const Text('Exposure Settings:',
             style: TextStyle(fontWeight: FontWeight.bold)),
         const SizedBox(height: 8),
-        Container(
-          padding: const EdgeInsets.all(8),
-          decoration: BoxDecoration(
-            color: Colors.blue.shade50,
-            borderRadius: BorderRadius.circular(4),
-            border: Border.all(color: Colors.blue.shade200),
-          ),
-          child: Row(
-            children: [
-              Icon(Icons.info_outline, size: 18, color: Colors.blue.shade800),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  'Exposure, gain, and brightness are applied directly to '
-                  'the camera driver on Save & Apply - the live preview '
-                  'updates immediately. Cameras that lack a control keep '
-                  'their default for it.',
-                  style: TextStyle(fontSize: 11, color: Colors.blue.shade800),
-                ),
-              ),
-            ],
-          ),
-        ),
+        _buildExposureNote(),
         SwitchListTile(
           contentPadding: EdgeInsets.zero,
           title: const Text('Auto Exposure'),
@@ -533,6 +517,65 @@ class _SettingsScreenState extends State<SettingsScreen> {
               _autoExposure ? null : (v) => setState(() => _brightness = v),
         ),
       ],
+    );
+  }
+
+  /// Small grey note marking a capture setting this platform's backend
+  /// stores but cannot apply (see
+  /// `CameraBackend.unsupportedCaptureSettings`). Renders nothing when the
+  /// backend does apply it, so the Windows UI is unchanged.
+  Widget _buildUnsupportedNote(String setting) {
+    if (!widget.cameraService.unsupportedCaptureSettings.contains(setting)) {
+      return const SizedBox.shrink();
+    }
+    return Padding(
+      padding: const EdgeInsets.only(top: 4),
+      child: Text(
+        'Saved for parity, but this platform\u2019s capture backend does not '
+        'expose a $setting control - the camera picks its own.',
+        style: TextStyle(fontSize: 11, color: Colors.orange.shade800),
+      ),
+    );
+  }
+
+  /// The exposure/gain/brightness explainer: blue "applies immediately" on
+  /// backends with driver-level property sets (Windows DirectShow), amber
+  /// "stored only" where there is no equivalent (macOS AVFoundation).
+  Widget _buildExposureNote() {
+    final supported = widget.cameraService.supportsPictureControls;
+    final color = supported ? Colors.blue : Colors.orange;
+    return Container(
+      padding: const EdgeInsets.all(8),
+      decoration: BoxDecoration(
+        color: color.shade50,
+        borderRadius: BorderRadius.circular(4),
+        border: Border.all(color: color.shade200),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            supported ? Icons.info_outline : Icons.warning_amber_outlined,
+            size: 18,
+            color: color.shade800,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              supported
+                  ? 'Exposure, gain, and brightness are applied directly to '
+                      'the camera driver on Save & Apply - the live preview '
+                      'updates immediately. Cameras that lack a control keep '
+                      'their default for it.'
+                  : 'Exposure, gain, and brightness are stored but NOT '
+                      'applied on this platform: the driver-level property '
+                      'sets behind them are Windows-only (DirectShow). Use '
+                      'the camera vendor\u2019s own utility, or macOS Camera '
+                      'settings, to adjust the picture.',
+              style: TextStyle(fontSize: 11, color: color.shade800),
+            ),
+          ),
+        ],
+      ),
     );
   }
 

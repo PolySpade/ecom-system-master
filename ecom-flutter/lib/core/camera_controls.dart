@@ -19,6 +19,7 @@
 library;
 
 import 'dart:ffi';
+import 'dart:io';
 
 import 'package:ffi/ffi.dart';
 
@@ -171,8 +172,19 @@ String? canonicalDeviceId(String? devicePath) {
 /// Applies [values] to the camera identified by [cameraName] (the raw name
 /// from camera_windows / availableCameras). Returns a human-readable
 /// per-property report; throws [StateError] when the device cannot be
-/// found or COM setup fails.
+/// found or COM setup fails, and [UnsupportedError] off Windows.
+///
+/// DirectShow is Windows-only, so callers must gate on
+/// `CameraService.supportsPictureControls` rather than calling this blind -
+/// on macOS AVFoundation there is no equivalent driver property set, and
+/// this guard exists so that mistake surfaces as a clear error instead of a
+/// failed `ole32.dll` load.
 String applyCameraControls(String cameraName, CameraControlValues values) {
+  if (!Platform.isWindows) {
+    throw UnsupportedError(
+      'Camera picture controls require Windows DirectShow',
+    );
+  }
   final targetPath = canonicalDeviceId(devicePathFromCameraName(cameraName));
   final targetName = friendlyNameFromCameraName(cameraName).toLowerCase();
 
