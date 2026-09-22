@@ -51,7 +51,17 @@ class ProcessingStatusIndicator extends StatelessWidget {
                 color: Theme.of(context).colorScheme.outline,
               ),
             const SizedBox(width: 6),
-            Text(text, style: Theme.of(context).textTheme.bodySmall),
+            // Flexible, not a bare Text: this line sits in the narrow
+            // landscape side panel, where "Compressing... (3 queued)" is
+            // wider than the panel and would otherwise overflow.
+            Flexible(
+              child: Text(
+                text,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ),
           ],
         );
       },

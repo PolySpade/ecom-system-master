@@ -1453,11 +1453,12 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
         width: _kLandscapePanelWidth,
         child: SafeArea(
           left: false,
-          // Container has no height of its own here, so it stretches to the
-          // full height the Positioned gives it; the content scrolls inside
-          // because the backlog row and status lines can overflow a
-          // landscape screen.
-          child: panel,
+          // Hug the content instead of stretching to the full height the
+          // Positioned allows: a full-height card reads as half the screen
+          // being chrome, when the controls only need a few rows. The
+          // SingleChildScrollView inside still takes over once the content
+          // is taller than the screen (backlog row, long status lines).
+          child: Align(alignment: Alignment.centerRight, child: panel),
         ),
       );
     }
@@ -1474,11 +1475,19 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
 
   /// Width of the landscape side panel.
   ///
-  /// 240 was measured on-device to overflow by 62 physical pixels (~21dp
-  /// at 3x) on the barcode-field + submit-button row, and to wrap the Scan
-  /// button's label onto two lines. 280 clears both with room to spare
-  /// while still leaving the feed most of a 16:9 screen.
-  static const double _kLandscapePanelWidth = 280;
+  /// 240 originally overflowed by 62 physical pixels (~21dp at 3x) because
+  /// the barcode field and the submit button shared one row; moving Submit
+  /// onto its own full-width row removed that constraint, so the panel no
+  /// longer needs 280. 220 was tried and clipped the Scan and Stop labels
+  /// onto two lines; 240 keeps every label on one line while still giving
+  /// the feed clearly the larger share of the screen.
+  static const double _kLandscapePanelWidth = 240;
+
+  /// Horizontal padding for the Scan/Stop buttons. Tight in landscape,
+  /// where the two of them share the narrow side panel; the Material
+  /// default everywhere else.
+  static EdgeInsets? _buttonPadding(bool landscape) =>
+      landscape ? const EdgeInsets.symmetric(horizontal: 4) : null;
 
   /// How much of the right edge the side panel occupies, so the feed and
   /// the overlays can stop short of it instead of running underneath.
@@ -1671,14 +1680,19 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
                       onPressed: scan.armed
                           ? _disarmCameraScan
                           : _armCameraScan,
-                      style: scan.armed
-                          ? FilledButton.styleFrom(
-                              backgroundColor: _kDangerColor.withValues(
-                                alpha: 0.1,
-                              ),
-                              foregroundColor: _kDangerColor,
-                            )
-                          : null,
+                      style: FilledButton.styleFrom(
+                        // Two buttons share ~200dp in the landscape side
+                        // panel, and the default 24dp horizontal padding
+                        // eats enough of that to ellipsize a four-letter
+                        // label once the operator has a large system font
+                        // scale. Trimming the padding keeps the words
+                        // readable without widening the panel.
+                        padding: _buttonPadding(landscape),
+                        backgroundColor: scan.armed
+                            ? _kDangerColor.withValues(alpha: 0.1)
+                            : null,
+                        foregroundColor: scan.armed ? _kDangerColor : null,
+                      ),
                       label: Text(
                         scan.armed ? 'Scanning...' : 'Scan',
                         maxLines: 1,
@@ -1692,11 +1706,16 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
             Expanded(
               child: FilledButton(
                 style: FilledButton.styleFrom(
+                  padding: _buttonPadding(landscape),
                   backgroundColor: _kDangerColor,
                   foregroundColor: Colors.white,
                 ),
                 onPressed: isRecording ? _manualStop : null,
-                child: const Text('Stop'),
+                child: const Text(
+                  'Stop',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
               ),
             ),
           ],
@@ -1718,15 +1737,15 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
         body: Stack(
           fit: StackFit.expand,
           children: [
-            // Inset by the side panel in landscape: the feed sits BESIDE
-            // the controls rather than being partly covered by them.
-            Positioned(
-              left: 0,
-              top: 0,
-              bottom: 0,
-              right: _landscapePanelInset,
-              child: _buildPreviewArea(),
-            ),
+            // The feed always covers the entire screen, in both
+            // orientations. In landscape the control panel floats ON TOP of
+            // it as a translucent card rather than the feed stopping short
+            // of the panel - stopping short left the panel sitting in its
+            // own black box, with visible black bands above and below it.
+            // The overlays (top bar, chips, banners) still inset by
+            // _landscapePanelInset so they stay readable beside the panel;
+            // only the feed runs underneath.
+            Positioned.fill(child: _buildPreviewArea()),
             ?_buildRecordingOverlay(),
             _buildTopBar(),
             ?_buildInterruptedBanner(),

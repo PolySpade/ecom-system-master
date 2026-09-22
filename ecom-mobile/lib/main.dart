@@ -52,6 +52,11 @@ Future<void> main() async {
     config.appOrientation.preferredOrientations,
   );
 
+  // Draw under the status and navigation bars so the camera feed reaches
+  // every pixel. edgeToEdge, not immersive: the operator still needs the
+  // navigation bar, it just stops carving a black strip out of the feed.
+  await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+
   final logger = Logger('ecom_flutter', '${config.logPath}/app.log');
   logger.info('Application starting');
 

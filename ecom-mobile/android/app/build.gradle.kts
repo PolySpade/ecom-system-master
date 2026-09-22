@@ -39,6 +39,20 @@ android {
     }
 }
 
+// The `integration_test` dev dependency drags in espresso 3.2.0, which
+// predates AGP's namespace requirement: espresso-core and
+// espresso-idling-resource both declare `androidx.test.espresso`, and the
+// manifest merger rejects that as a duplicate namespace, failing
+// `processDebugMainManifest` before any of our code is compiled. Forcing the
+// namespaced 3.5+ line resolves the collision; nothing in the app calls
+// espresso directly.
+configurations.all {
+    resolutionStrategy {
+        force("androidx.test.espresso:espresso-core:3.5.1")
+        force("androidx.test.espresso:espresso-idling-resource:3.5.1")
+    }
+}
+
 kotlin {
     compilerOptions {
         jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
