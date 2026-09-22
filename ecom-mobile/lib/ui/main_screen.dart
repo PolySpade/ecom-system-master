@@ -1156,20 +1156,13 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
           // Whichever dimension the preview is "narrower" on relative to
           // the screen is stretched to fill it; the other overflows and is
           // clipped below - cropping the feed instead of squishing it.
-          // Landscape fits the WHOLE frame (contain): nothing is cropped,
-          // so the operator sees everything the camera sees. A screen and a
-          // sensor are different shapes, so filling every pixel and showing
-          // every pixel are mutually exclusive - showing the whole parcel
-          // wins for a packing station. Beside a 280dp panel the fit is
-          // near-total anyway.
-          //
-          // Portrait keeps cover-fill, the deliberate full-screen
-          // edge-to-edge look from the B6 redesign.
-          final contain =
-              widget.config.appOrientation == AppOrientation.landscape;
-          final matchWidth = contain
-              ? screenAspectRatio < previewAspectRatio
-              : screenAspectRatio > previewAspectRatio;
+          // Cover-fill in both orientations: the feed scales up until it
+          // fills its area and the overflow is clipped. A screen and a
+          // sensor are different shapes, so filling every pixel means
+          // cropping some of the frame - that is the deliberate choice
+          // here, because a letterboxed feed with black bands reads as
+          // broken on a station display. Contain was tried and rejected.
+          final matchWidth = screenAspectRatio > previewAspectRatio;
           final childWidth = matchWidth
               ? size.width
               : size.height * previewAspectRatio;
@@ -1451,7 +1444,12 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
       return Positioned(
         right: 0,
         top: 0,
-        bottom: 0,
+        // Shrink above the soft keyboard rather than letting it cover the
+        // panel's buttons. viewInsets is animated by the framework over the
+        // keyboard's own animation, so the panel glides instead of being
+        // abruptly clipped - matching how the portrait panel lifts. The
+        // feed is untouched, so nothing else on screen reflows.
+        bottom: MediaQuery.viewInsetsOf(context).bottom,
         width: _kLandscapePanelWidth,
         child: SafeArea(
           left: false,
