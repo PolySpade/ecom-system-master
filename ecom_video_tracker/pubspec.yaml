@@ -25,6 +25,9 @@ dependencies:
   # Desktop camera — Windows/macOS/Linux via OpenCV FFI
   opencv_dart: ^1.3.0
 
+  # GPU texture renderer for lag-free desktop camera preview
+  texture_rgba_renderer: ^0.0.16
+
   # Video compression — mobile only (community fork)
   ffmpeg_kit_flutter_new: ^4.1.0
 
