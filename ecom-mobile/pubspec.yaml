@@ -1,5 +1,5 @@
 name: ecom_mobile
-description: "Ecom Video Tracker - Android packing station (fork of ecom-flutter)."
+description: "Ecom Video Tracker - Android/iPhone packing station (fork of ecom-flutter)."
 # The following line prevents the package from being accidentally published to
 # pub.dev using `flutter pub publish`. This is preferred for private packages.
 publish_to: 'none' # Remove this line if you wish to publish to pub.dev
@@ -76,6 +76,12 @@ flutter:
   # included with your application, so that you can use the icons in
   # the material Icons class.
   uses-material-design: true
+
+  # Watermark font for iOS. Android burns the watermark with a system font
+  # (/system/fonts); iOS has no stable, sandbox-readable font path, so the
+  # font ships with the app and is unpacked at startup (watermark_font.dart).
+  assets:
+    - assets/fonts/DejaVuSans.ttf
 
   # To add assets to your application, add an assets section, like this:
   # assets:

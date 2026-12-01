@@ -1,10 +1,11 @@
 /// Device screen control - holds the display awake while the app is in use.
 ///
 /// A packing station sits idle between scans; the system display timeout
-/// would otherwise turn the screen off, which on Android pauses the
-/// activity and makes the OS revoke camera access, killing an in-progress
-/// recording. This wraps the host activity's FLAG_KEEP_SCREEN_ON (see
-/// MainActivity.kt) - no WAKE_LOCK permission is involved.
+/// would otherwise turn the screen off, which pauses the app and makes the
+/// OS revoke camera access, killing an in-progress recording. On Android
+/// this wraps the host activity's FLAG_KEEP_SCREEN_ON (see MainActivity.kt,
+/// no WAKE_LOCK permission involved); on iOS it disables the idle timer
+/// (see AppDelegate.swift).
 library;
 
 import 'dart:io';
@@ -26,7 +27,7 @@ class DeviceScreen {
   /// failing to hold the screen awake must not break recording.
   static Future<void> setKeepScreenOn(bool enabled) async {
     _keepScreenOn = enabled;
-    if (!Platform.isAndroid) return;
+    if (!Platform.isAndroid && !Platform.isIOS) return;
     try {
       await channel.invokeMethod<void>(
         'setKeepScreenOn',

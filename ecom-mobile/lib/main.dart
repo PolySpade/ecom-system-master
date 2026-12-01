@@ -11,6 +11,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:path_provider/path_provider.dart';
 
 import 'core/barcode_decoder.dart';
 import 'core/barcode_handler.dart';
@@ -23,6 +24,7 @@ import 'core/logger.dart';
 import 'core/startup_cleanup.dart';
 import 'core/storage_root.dart';
 import 'core/video_processing_service.dart';
+import 'core/watermark_font.dart';
 import 'ui/main_screen.dart';
 
 /// Toggle between the two candidate global-keyboard-capture mechanisms for
@@ -62,10 +64,12 @@ Future<void> main() async {
   logger.info('Application starting');
 
   // Prefer the configured public Movies root; fall back to the app-private
-  // videos dir when it is not writable on this device.
+  // videos dir when it is not writable on this device. iOS only ever uses
+  // the app-private dir (shown in the Files app).
+  final privateVideoRoot = '${config.baseDir}${Platform.pathSeparator}videos';
   final videoRoot = await resolveWritableVideoRoot(
-    config.videoStoragePath,
-    '${config.baseDir}${Platform.pathSeparator}videos',
+    preferredVideoRoot(config.videoStoragePath, privateVideoRoot),
+    privateVideoRoot,
     logger,
   );
   logger.info('Video root: $videoRoot');
@@ -125,7 +129,18 @@ Future<void> main() async {
 
   // Serialized post-save FFmpeg worker: the watermark pass and library
   // compression share one queue so two encodes never run at once.
-  final processingService = VideoProcessingService(logger);
+  // iOS burns the watermark with the font bundled in the app; Android
+  // keeps using its system fonts.
+  final bundledFont = Platform.isIOS
+      ? await unpackWatermarkFont(
+          (await getApplicationSupportDirectory()).path,
+          logger,
+        )
+      : null;
+  final processingService = VideoProcessingService(
+    logger,
+    findFont: bundledFont == null ? null : () => bundledFont,
+  );
 
   runApp(
     EcomVideoTrackerApp(

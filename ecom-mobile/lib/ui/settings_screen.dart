@@ -15,6 +15,7 @@ library;
 import 'dart:io';
 
 import 'package:camera/camera.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
@@ -156,7 +157,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _facing = CameraFacing.fromName(sm.getCameraFacing());
 
     _customVideoPath = sm.get('storage', 'video_path') as String? ?? '';
-    _videoLocation = videoLocationFor(_customVideoPath);
+    // iOS has a single storage location (the app's own folder), so there
+    // is nothing to choose and Save writes the relative private path.
+    _videoLocation = _isIOS
+        ? VideoLocation.appPrivate
+        : videoLocationFor(_customVideoPath);
 
     _keepScreenAwake = sm.getKeepScreenAwake();
     _resumeAfterInterruption = sm.getResumeAfterInterruption();
@@ -184,6 +189,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
     return (1280, 720);
   }
+
+  /// iOS apps can only write inside their own container: no public Movies
+  /// folder, and no meaningful custom path.
+  bool get _isIOS => defaultTargetPlatform == TargetPlatform.iOS;
 
   String get _selectedVideoPath => switch (_videoLocation) {
     VideoLocation.gallery => kPublicVideoPath,
@@ -478,59 +487,73 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
-        const Text(
-          'Save recordings to:',
-          style: TextStyle(fontWeight: FontWeight.bold),
-        ),
-        const SizedBox(height: 4),
-        RadioGroup<VideoLocation>(
-          groupValue: _videoLocation,
-          onChanged: (v) => setState(() => _videoLocation = v!),
-          child: Column(
-            children: [
-              const RadioListTile<VideoLocation>(
-                contentPadding: EdgeInsets.zero,
-                value: VideoLocation.gallery,
-                title: Text('Phone storage (Movies/EcomTracker)'),
-                subtitle: Text(
-                  'Visible in the gallery and over USB, and survives '
-                  'uninstalling the app. Some phones do not allow this - '
-                  'the app falls back to private storage automatically.',
-                ),
-              ),
-              const RadioListTile<VideoLocation>(
-                contentPadding: EdgeInsets.zero,
-                value: VideoLocation.appPrivate,
-                title: Text('App-private storage'),
-                subtitle: Text(
-                  'Always writable, but hidden from the gallery and DELETED '
-                  'if the app is uninstalled. Use Search to open or share '
-                  'videos.',
-                ),
-              ),
-              // Only offered when settings.json already holds a hand-edited
-              // path, so selecting it keeps that path rather than the UI
-              // silently rewriting it.
-              if (_videoLocation == VideoLocation.custom)
-                RadioListTile<VideoLocation>(
+        if (_isIOS) ...[
+          const Text(
+            'Recordings are saved on this iPhone:',
+            style: TextStyle(fontWeight: FontWeight.bold),
+          ),
+          const SizedBox(height: 4),
+          const Text(
+            'Open the Files app > On My iPhone > Ecom Tracker > videos to '
+            'browse, copy or AirDrop them, or connect the phone to a '
+            'computer. Deleting the app deletes its recordings - copy them '
+            'off first.',
+          ),
+        ] else ...[
+          const Text(
+            'Save recordings to:',
+            style: TextStyle(fontWeight: FontWeight.bold),
+          ),
+          const SizedBox(height: 4),
+          RadioGroup<VideoLocation>(
+            groupValue: _videoLocation,
+            onChanged: (v) => setState(() => _videoLocation = v!),
+            child: Column(
+              children: [
+                const RadioListTile<VideoLocation>(
                   contentPadding: EdgeInsets.zero,
-                  value: VideoLocation.custom,
-                  title: const Text('Custom path (from settings.json)'),
-                  subtitle: Text(_customVideoPath),
+                  value: VideoLocation.gallery,
+                  title: Text('Phone storage (Movies/EcomTracker)'),
+                  subtitle: Text(
+                    'Visible in the gallery and over USB, and survives '
+                    'uninstalling the app. Some phones do not allow this - '
+                    'the app falls back to private storage automatically.',
+                  ),
                 ),
-            ],
+                const RadioListTile<VideoLocation>(
+                  contentPadding: EdgeInsets.zero,
+                  value: VideoLocation.appPrivate,
+                  title: Text('App-private storage'),
+                  subtitle: Text(
+                    'Always writable, but hidden from the gallery and DELETED '
+                    'if the app is uninstalled. Use Search to open or share '
+                    'videos.',
+                  ),
+                ),
+                // Only offered when settings.json already holds a hand-edited
+                // path, so selecting it keeps that path rather than the UI
+                // silently rewriting it.
+                if (_videoLocation == VideoLocation.custom)
+                  RadioListTile<VideoLocation>(
+                    contentPadding: EdgeInsets.zero,
+                    value: VideoLocation.custom,
+                    title: const Text('Custom path (from settings.json)'),
+                    subtitle: Text(_customVideoPath),
+                  ),
+              ],
+            ),
           ),
-        ),
-        const SizedBox(height: 8),
-        Text(
-          'Changing this takes effect after the app is restarted; '
-          'recordings already saved stay where they are.',
-          style: TextStyle(
-            fontSize: 11,
-            fontStyle: FontStyle.italic,
-            color: Colors.grey.shade600,
+          const SizedBox(height: 8),
+          Text(
+            'Changing this takes effect after the app is restarted; '
+            'recordings already saved stay where they are.',
+            style: TextStyle(
+              fontSize: 11,
+              fontStyle: FontStyle.italic,
+              color: Colors.grey.shade600,
+            ),
           ),
-        ),
+        ],
         if (resolved != null) ...[
           const SizedBox(height: 12),
           const Text(
@@ -612,7 +635,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           title: const Text('Keep the screen awake'),
           subtitle: const Text(
             'Stops the phone\'s display timeout while this app is open. '
-            'Without it the screen sleeps, Android takes the camera away, '
+            'Without it the screen sleeps, the system takes the camera away, '
             'and the recording stops.',
           ),
           value: _keepScreenAwake,
@@ -632,7 +655,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
         const SizedBox(height: 16),
         Text(
-          'Android does not let an app hold the camera once another app '
+          'The phone does not let an app hold the camera once another app '
           'takes over the screen, so an incoming call always ends the '
           'current recording. The app finishes writing the file and closes '
           'its record first, so nothing is lost or left unplayable.',

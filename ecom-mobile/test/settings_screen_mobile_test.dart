@@ -9,6 +9,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:camera/camera.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
@@ -186,6 +187,29 @@ void main() {
       await switchTab(tester, 'Storage');
 
       expect(find.text('${tempDir.path}/videos'), findsOneWidget);
+    });
+
+    testWidgets('iPhone offers no location choice and saves the private path',
+        (tester) async {
+      // Reset before the body returns: the binding asserts the override is
+      // cleared at the end of every test.
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      try {
+        await pumpSettings(tester);
+        await switchTab(tester, 'Storage');
+
+        expect(find.text('Phone storage (Movies/EcomTracker)'), findsNothing);
+        expect(find.text('App-private storage'), findsNothing);
+        expect(find.textContaining('Files app'), findsOneWidget);
+
+        await tapSaveAndDismiss(tester);
+        expect(
+          (readSaved()['storage'] as Map)['video_path'],
+          kPrivateVideoPath,
+        );
+      } finally {
+        debugDefaultTargetPlatformOverride = null;
+      }
     });
   });
 

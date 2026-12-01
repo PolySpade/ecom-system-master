@@ -1,0 +1,129 @@
+name: iOS build (ecom-mobile)
+
+# Builds the iPhone app on a GitHub-hosted Mac, since Xcode does not run on
+# Windows or Linux. Start it from the Actions tab ("Run workflow") once this
+# file is on the default branch, or from any branch by pushing a tag:
+#   git tag ios-build-1 && git push origin ios-build-1
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "ios-*"
+
+env:
+  FLUTTER_VERSION: "3.47.5"
+  BUNDLE_ID: com.ecom.ecomMobile
+
+jobs:
+  # Needs no Apple account. Proves the app compiles for iOS and produces an
+  # IPA that is NOT signed: it cannot be installed as-is, only after a tool
+  # such as Sideloadly or AltStore re-signs it with an Apple ID.
+  unsigned:
+    name: Unsigned IPA
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: ecom-mobile
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - run: flutter pub get
+
+      - run: flutter build ios --release --no-codesign
+
+      # An .ipa is a zip with the .app inside a top-level Payload/ folder.
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p build/ipa/Payload
+          cp -R build/ios/iphoneos/Runner.app build/ipa/Payload/
+          cd build/ipa
+          zip -qry EcomTracker-unsigned.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EcomTracker-unsigned-ipa
+          path: ecom-mobile/build/ipa/EcomTracker-unsigned.ipa
+          if-no-files-found: error
+
+  # Signed App Store / TestFlight build through sparkfabrik/ios-build-action
+  # (the "Build iOS Action" on the Marketplace). That action always signs
+  # with fastlane match and an App Store Connect API key, so it only runs
+  # once a paid Apple Developer account is set up:
+  #   - repository variable IOS_SIGNED_BUILD = true
+  #   - secrets APPLE_TEAM_ID, APPLE_TEAM_NAME, APPLE_KEY_ID,
+  #     APPLE_KEY_ISSUER_ID, APPLE_KEY_CONTENT, MATCH_GIT_URL,
+  #     MATCH_GIT_BASIC_AUTHORIZATION, MATCH_PASSWORD
+  #   - a match certificates repo already populated for this bundle id
+  #     (`fastlane match appstore` run once from a Mac)
+  signed:
+    name: Signed IPA (Build iOS Action)
+    if: vars.IOS_SIGNED_BUILD == 'true'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      # Generates ios/Flutter/Generated.xcconfig and installs the pods, so
+      # the action below can archive the workspace like a native project.
+      - name: Prepare the Xcode project
+        working-directory: ecom-mobile
+        run: |
+          flutter pub get
+          flutter build ios --release --no-codesign --config-only
+
+      # The Flutter template signs automatically with no team. match
+      # installs a specific profile, so point the Runner target at it.
+      - name: Use the match profile for signing
+        env:
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          ruby -e '
+            require "xcodeproj"
+            project = Xcodeproj::Project.open("ecom-mobile/ios/Runner.xcodeproj")
+            runner = project.targets.find { |t| t.name == "Runner" }
+            runner.build_configurations.each do |config|
+              config.build_settings["CODE_SIGN_STYLE"] = "Manual"
+              config.build_settings["DEVELOPMENT_TEAM"] = ENV["TEAM_ID"]
+              config.build_settings["CODE_SIGN_IDENTITY"] = "Apple Distribution"
+              config.build_settings["PROVISIONING_PROFILE_SPECIFIER"] =
+                "match AppStore #{ENV["BUNDLE_ID"]}"
+            end
+            project.save
+          '
+
+      - uses: sparkfabrik/ios-build-action@v2.3.2
+        with:
+          project-path: ecom-mobile/ios/Runner.xcodeproj
+          workspace-path: ecom-mobile/ios/Runner.xcworkspace
+          scheme: Runner
+          configuration: Release
+          export-method: app-store
+          output-path: build-output/EcomTracker.ipa
+          ios-app-id: ${{ env.BUNDLE_ID }}
+          team-id: ${{ secrets.APPLE_TEAM_ID }}
+          team-name: ${{ secrets.APPLE_TEAM_NAME }}
+          apple-key-id: ${{ secrets.APPLE_KEY_ID }}
+          apple-key-issuer-id: ${{ secrets.APPLE_KEY_ISSUER_ID }}
+          apple-key-content: ${{ secrets.APPLE_KEY_CONTENT }}
+          match-git-url: ${{ secrets.MATCH_GIT_URL }}
+          match-git-basic-authorization: ${{ secrets.MATCH_GIT_BASIC_AUTHORIZATION }}
+          match-password: ${{ secrets.MATCH_PASSWORD }}
+          match-build-type: appstore
+          upload-to-testflight: false
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EcomTracker-signed-ipa
+          path: build-output/EcomTracker.ipa
+          if-no-files-found: error
